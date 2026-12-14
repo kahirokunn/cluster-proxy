@@ -164,24 +164,42 @@ func (c *ManagedProxyConfigurationReconciler) reconcileResources(ctx context.Con
 	if err != nil {
 		return secrets.conflicts, "CertificateRotationFailed", err
 	}
-	entrypoint, loadBalancer, err := c.ensureEntrypoint(config)
-	if err != nil {
-		if errors.Is(err, reconcile.TerminalError(nil)) {
-			return secrets.conflicts, "InvalidProxyServerConfiguration", err
-		}
-		return secrets.conflicts, "EntrypointUnavailable", err
+	entrypoint, loadBalancer, entrypointErr := c.ensureEntrypoint(config)
+	var certificates []metav1.Condition
+	if entrypointErr != nil {
+		certificates, err = c.renewServingCertificates(ctx, config, secrets)
+	} else {
+		certificates, err = c.rotateCertificates(ctx, config, certificateTargets(config, entrypoint), secrets)
 	}
-	certificates, err := c.rotateCertificates(ctx, config, entrypoint, secrets)
 	if err != nil {
 		return certificates, "CertificateRotationFailed", err
 	}
 	for _, condition := range certificates {
+		if condition.Status != metav1.ConditionTrue && entrypointErr != nil {
+			// Preserve the entrypoint retry and the per-Secret conditions. A
+			// conflict must not change the running Deployment's certificate hash.
+			return certificates, entrypointFailureReason(entrypointErr), entrypointErr
+		}
 		if condition.Reason == secretConflictReason {
 			return certificates, secretConflictReason, errors.New(condition.Message)
 		}
 		if condition.Status != metav1.ConditionTrue {
 			return certificates, "CertificateRotationFailed", fmt.Errorf("certificate not ready: %s", condition.Type)
 		}
+	}
+
+	if entrypointErr != nil {
+		if meta.IsStatusConditionTrue(certificates, proxyv1alpha1.ConditionTypeProxyServerSecretSigned) &&
+			meta.IsStatusConditionTrue(certificates, proxyv1alpha1.ConditionTypeAgentServerSecretSigned) {
+			hash, err := c.proxyServerCertificateHash(config, c.SelfSigner.CAData())
+			if err != nil {
+				return certificates, "CertificateRotationFailed", err
+			}
+			if _, err := c.refreshServingCertHash(config, hash); err != nil {
+				return certificates, "DeploymentFailed", err
+			}
+		}
+		return certificates, entrypointFailureReason(entrypointErr), entrypointErr
 	}
 
 	modified, err := c.deployProxyServer(config, loadBalancer)
@@ -195,6 +213,13 @@ func (c *ManagedProxyConfigurationReconciler) reconcileResources(ctx context.Con
 		klog.Infof("Proxy server resources are up-to-date")
 	}
 	return certificates, "", nil
+}
+
+func entrypointFailureReason(err error) string {
+	if errors.Is(err, reconcile.TerminalError(nil)) {
+		return "InvalidProxyServerConfiguration"
+	}
+	return "EntrypointUnavailable"
 }
 
 func (c *ManagedProxyConfigurationReconciler) deployProxyServer(config *proxyv1alpha1.ManagedProxyConfiguration, loadBalancer *corev1.Service) (bool, error) {
@@ -404,11 +429,15 @@ func (c *ManagedProxyConfigurationReconciler) ensure(config *proxyv1alpha1.Manag
 	return false, true, nil
 }
 
+func ownedByConfiguration(object metav1.Object, config *proxyv1alpha1.ManagedProxyConfiguration) bool {
+	return slices.ContainsFunc(object.GetOwnerReferences(), func(ref metav1.OwnerReference) bool {
+		return ref.UID == config.UID && isProxyConfigOwner(&ref) && ref.Name == config.Name
+	})
+}
+
 func checkDeploymentOwner(deployment metav1.Object, config *proxyv1alpha1.ManagedProxyConfiguration) error {
-	for _, ref := range deployment.GetOwnerReferences() {
-		if ref.UID == config.UID && ref.Kind == "ManagedProxyConfiguration" && ref.Name == config.Name {
-			return nil
-		}
+	if ownedByConfiguration(deployment, config) {
+		return nil
 	}
 	return fmt.Errorf("deployment %s/%s is not owned by ManagedProxyConfiguration %s (UID %s)",
 		deployment.GetNamespace(), deployment.GetName(), config.Name, config.UID)
