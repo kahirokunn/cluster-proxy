@@ -1136,6 +1136,53 @@ func TestNewAgentAddon(t *testing.T) {
 			expectedErrorMsg:   "serviceProxyKubeAPIQPS",
 		},
 		{
+			name:    "probe a loopback-only proxy-agent from inside its container",
+			cluster: newCluster(clusterName, true),
+			addon:   newAddonWithDeploymentConfig(),
+			managedProxyConfig: func() *proxyv1alpha1.ManagedProxyConfiguration {
+				config := newManagedProxyConfig(managedProxyConfigName, proxyv1alpha1.EntryPointTypePortForward)
+				config.Spec.ProxyAgent.AdditionalArgs = []string{"--health-server-host=127.0.0.1", "--health-server-port=8088"}
+				return config
+			}(),
+			addOndDeploymentConfigs: []runtime.Object{newAddOnDeploymentConfigWithVariables(addOndDeployConfigName, clusterName)},
+			enableKubeApiProxy:      true,
+			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
+				deployment := getAgentDeployment(manifests)
+				agent := getDeploymentContainer(deployment, "proxy-agent")
+				assert.Contains(t, agent.ReadinessProbe.Exec.Command, "http://127.0.0.1:8088/readyz")
+				assert.Contains(t, agent.LivenessProbe.Exec.Command, "http://127.0.0.1:8088/healthz")
+				assert.Equal(t, agent.LivenessProbe.Exec, agent.StartupProbe.Exec)
+				assert.Contains(t, getDeploymentContainer(deployment, "addon-agent").Args, "--proxy-agent-health-port=8088")
+			},
+		},
+		{
+			name:    "kubelet and Lease follow the effective proxy-agent health port",
+			cluster: newCluster(clusterName, true),
+			addon:   newAddonWithDeploymentConfig(),
+			managedProxyConfig: func() *proxyv1alpha1.ManagedProxyConfiguration {
+				config := newManagedProxyConfig(managedProxyConfigName, proxyv1alpha1.EntryPointTypePortForward)
+				config.Spec.ProxyAgent.AdditionalArgs = []string{
+					"--health-server-port=8087", "--sync-forever", " --keepalive-time ", "'30s' # tuned",
+					"--keepalive-timeout=10s # timeout",
+					`"-v=4"`, ` "--health-server-port" `, "'8088'",
+				}
+				return config
+			}(),
+			addOndDeploymentConfigs: []runtime.Object{newAddOnDeploymentConfigWithVariables(addOndDeployConfigName, clusterName)},
+			enableKubeApiProxy:      true,
+			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
+				deployment := getAgentDeployment(manifests)
+				agent := getDeploymentContainer(deployment, "proxy-agent")
+				addon := getDeploymentContainer(deployment, "addon-agent")
+				assert.Contains(t, strings.Join(agent.Args, " "), "--keepalive-time 30s --keepalive-timeout=10s -v=4 --health-server-port 8088")
+				for _, probe := range []*corev1.Probe{agent.StartupProbe, agent.ReadinessProbe, agent.LivenessProbe} {
+					assert.Equal(t, 8088, probe.HTTPGet.Port.IntValue())
+				}
+				assert.Contains(t, addon.Args, "--proxy-agent-health-port=8088")
+				assert.NotEqual(t, agent.LivenessProbe.HTTPGet.Port, addon.LivenessProbe.HTTPGet.Port)
+			},
+		},
+		{
 			name:    "per-spoke kube api tuning wins over hub-wide additional args",
 			cluster: newCluster(clusterName, true),
 			addon:   newAddonWithDeploymentConfig(),
@@ -1919,4 +1966,24 @@ func getCASecret(manifests []runtime.Object) *corev1.Secret {
 	}
 
 	return nil
+}
+
+func TestMalformedQuotedProxyAgentArgumentReportsItsIndex(t *testing.T) {
+	_, err := proxyAgentArgs([]string{"--keepalive-time", "'30s"})
+	assert.ErrorContains(t, err, "proxyAgent.additionalArgs[1]")
+}
+
+func TestRejectUnusableProxyAgentHealthSettings(t *testing.T) {
+	for _, args := range [][]string{
+		{"--health-server-port=0"}, {"--health-server-port=8888"}, {"--enable-tls-certificate-reload=false"},
+		{"--health-server-port=8091"}, {"--health-server-port=8094"}, {"--admin-server-port=8093"},
+		{"--admin-server-port=8888"}, {"--admin-server-port=8091"},
+	} {
+		_, err := proxyAgentListeners(args, true)
+		assert.Error(t, err, args)
+	}
+	_, err := proxyAgentListeners([]string{"--health-server-port=8091"}, false)
+	assert.NoError(t, err)
+	_, err = proxyAgentListeners([]string{"--health-server-port=8094", "--admin-server-port=8100"}, true)
+	assert.NoError(t, err)
 }

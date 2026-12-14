@@ -27,6 +27,7 @@ spec:
   - Ingress
   - Egress
   ingress:
+  # NetworkPolicy already allows kubelet probes from the Pod's own node.
   # service-proxy health / readiness and local proxied service traffic
   - ports:
     - protocol: TCP

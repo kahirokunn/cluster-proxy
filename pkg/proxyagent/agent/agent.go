@@ -6,12 +6,14 @@ import (
 	"embed"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/pkg/errors"
+	"github.com/spf13/pflag"
 	csrv1 "k8s.io/api/certificates/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 
 	"open-cluster-management.io/addon-framework/pkg/addonfactory"
 	"open-cluster-management.io/addon-framework/pkg/agent"
@@ -218,6 +221,14 @@ func GetClusterProxyValueFunc(
 			serviceEntryPointPort = 8091
 		}
 		portForward := entrypoint.Type == proxyv1alpha1.EntryPointTypePortForward
+		agentArgs, err := proxyAgentArgs(proxyConfig.Spec.ProxyAgent.AdditionalArgs)
+		if err != nil {
+			return nil, err
+		}
+		listeners, err := proxyAgentListeners(agentArgs, portForward)
+		if err != nil {
+			return nil, err
+		}
 		switch entrypoint.Type {
 		case proxyv1alpha1.EntryPointTypeHostname:
 			serviceEntryPoint = entrypoint.Hostname.Value
@@ -289,7 +300,10 @@ func GetClusterProxyValueFunc(
 			"serviceDomain":                serviceDomain,
 			"includeNamespaceCreation":     true,
 			"spokeAddonNamespace":          namespace,
-			"additionalProxyAgentArgs":     proxyConfig.Spec.ProxyAgent.AdditionalArgs,
+			"proxyAgentHealthPort":         listeners.healthPort,
+			"proxyAgentAdminPort":          listeners.adminPort,
+			"proxyAgentHealthLoopback":     listeners.healthLoopback,
+			"additionalProxyAgentArgs":     agentArgs,
 			"additionalServiceProxyArgs":   proxyConfig.Spec.ProxyAgent.AdditionalServiceProxyArgs,
 			"clusterName":                  cluster.Name,
 			"registry":                     registry,
@@ -385,4 +399,60 @@ func toAgentAddOnChartValues(caCertData []byte) func(config addonv1beta1.AddOnDe
 		}
 		return values, nil
 	}
+}
+
+type agentListeners struct {
+	healthPort     int
+	adminPort      int
+	healthLoopback string
+}
+
+// The old chart interpolated arguments as YAML scalars. Preserve its handling
+// of outer quotes, comments and whitespace before parsing flags and rendering argv.
+func proxyAgentArgs(args []string) ([]string, error) {
+	result := make([]string, len(args))
+	for i, arg := range args {
+		value := strings.TrimSpace(arg)
+		if strings.HasPrefix(value, `"`) || strings.HasPrefix(value, "'") ||
+			strings.Contains(value, " #") || strings.Contains(value, "\t#") {
+			if err := yaml.Unmarshal([]byte(value), &value); err != nil {
+				return nil, fmt.Errorf("proxyAgent.additionalArgs[%d]: invalid argument: %w", i, err)
+			}
+		}
+		result[i] = value
+	}
+	return result, nil
+}
+
+// Parse the effective ANP listeners that share the Pod network namespace.
+func proxyAgentListeners(args []string, portForward bool) (agentListeners, error) {
+	var listeners agentListeners
+	flags := pflag.NewFlagSet("proxy-agent", pflag.ContinueOnError)
+	flags.ParseErrorsAllowlist.UnknownFlags = true
+	flags.IntVar(&listeners.healthPort, "health-server-port", 8093, "")
+	flags.IntVar(&listeners.adminPort, "admin-server-port", 8094, "")
+	host := flags.String("health-server-host", "", "")
+	reload := flags.Bool("enable-tls-certificate-reload", true, "")
+	if err := flags.Parse(args); err != nil {
+		return listeners, fmt.Errorf("proxy-agent additional arguments: %w", err)
+	}
+	if !*reload {
+		return listeners, fmt.Errorf("proxy-agent requires --enable-tls-certificate-reload")
+	}
+	for _, port := range []int{listeners.healthPort, listeners.adminPort} {
+		if port <= 0 || port > 65535 || port == 8888 || (portForward && port == 8091) {
+			return listeners, fmt.Errorf("invalid or conflicting proxy-agent listener port %d", port)
+		}
+	}
+	if listeners.healthPort == listeners.adminPort {
+		return listeners, fmt.Errorf("proxy-agent health and admin listeners share port %d", listeners.healthPort)
+	}
+	switch *host {
+	case "", "0.0.0.0", "::":
+	case "localhost", "127.0.0.1", "::1":
+		listeners.healthLoopback = net.JoinHostPort(*host, strconv.Itoa(listeners.healthPort))
+	default:
+		return listeners, fmt.Errorf("--health-server-host must allow the local Lease check")
+	}
+	return listeners, nil
 }
