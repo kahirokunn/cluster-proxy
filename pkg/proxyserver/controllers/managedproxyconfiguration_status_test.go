@@ -27,7 +27,7 @@ func TestTransientFailurePreservesOnlyTheDeployedGeneration(t *testing.T) {
 		Type: proxyv1alpha1.ConditionTypeProxyServerDeployed, Status: metav1.ConditionTrue,
 	}}
 	requireNoError(t, r.Status().Update(ctx, config))
-	deployment := newProxyServerDeployment(config, r.imagePullPolicy, nil)
+	deployment := testProxyServerDeployment(t, config, r.imagePullPolicy)
 	deployment.Annotations[common.AnnotationKeyConfigurationGeneration] = "1"
 	_, err := native.AppsV1().Deployments(deployment.Namespace).Create(ctx, deployment, metav1.CreateOptions{})
 	requireNoError(t, err)
@@ -64,7 +64,7 @@ func TestTransientFailurePreservesOnlyTheDeployedGeneration(t *testing.T) {
 func TestDeploymentMustMatchTheCurrentConfigurationEvenAfterSuccessfulReconcile(t *testing.T) {
 	r, config, _ := newCertificateRolloutReconciler(t)
 	config.Generation = 2
-	deployment := newProxyServerDeployment(config, r.imagePullPolicy, nil)
+	deployment := testProxyServerDeployment(t, config, r.imagePullPolicy)
 	deployment.Annotations[common.AnnotationKeyConfigurationGeneration] = "1"
 
 	checkPending := func() {
