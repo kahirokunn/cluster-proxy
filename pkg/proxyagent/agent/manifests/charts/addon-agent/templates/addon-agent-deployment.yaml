@@ -261,17 +261,27 @@ spec:
             {{- if .Values.serviceProxyTokenReviewCacheTTL }}
             - {{ printf "--token-review-cache-ttl=%s" .Values.serviceProxyTokenReviewCacheTTL | quote }}
             {{- end }}
-          livenessProbe:
+          startupProbe:
             httpGet:
               path: /healthz
               port: 8000
-            initialDelaySeconds: 2
-            periodSeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /readyz
               port: 8000
             periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
