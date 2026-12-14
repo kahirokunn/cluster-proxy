@@ -38,6 +38,113 @@ The overall architecture is shown below:
 
 ![Arch](./hack/picture/arch.png)
 
+### What a Ready Pod tells you
+
+Each container has its own startup, readiness, and liveness probes. A Pod is
+Ready when all its containers are ready. For example, an agent that loses
+its last tunnel makes the Pod unready while it reconnects. The kubelet can
+restart a stalled container independently of its neighbors.
+
+The [probe comparison](./hack/picture/probe-targets.svg) shows which
+container answers each check. The [connection diagram](./hack/picture/probe-topology.svg)
+shows which container opens each connection, and the [outage diagram](./hack/picture/probe-recovery.svg)
+shows how Pod readiness changes as proxy-server replicas go offline and recover.
+
+| Container | Default readiness endpoint | What it checks |
+| --- | --- | --- |
+| `proxy-server` | `8092/healthz` | The process responds after binding both gRPC listeners. The Service stays available to the first agent and to reconnecting agents. |
+| `proxy-agent` | `8093/readyz` | At least one healthy connection to a proxy-server. |
+| `addon-agent` | `8888/readyz` | Local initialization and, in PortForward mode, the local listener. |
+| `user-server` | `8000/readyz` | Initial cache sync, a fresh TLS handshake on the HTTPS listener, and a new mTLS gRPC connection to the proxy-server Service. |
+| `service-proxy` | `8000/readyz` | Authentication setup and a fresh TLS handshake on the HTTPS listener. |
+| `manager` and `controllers` | `58081/readyz` and `8081/readyz` | Initial synchronization of the Secret informer and controller caches, including on standby replicas. |
+
+The hub serves multiple managed clusters. Its readiness cannot guarantee that
+a particular cluster or backend Service is reachable. The proxy-agent reports
+connectivity for its own managed cluster. The kubelet probes every two
+seconds to detect loss of the last tunnel quickly. During an outage, ANP
+v0.37.3 logs an INFO message for each failed check, about 30 per minute
+per agent at that interval. The optional Lease check uses the same endpoint.
+
+The `controllers` and `user-server` containers share a Pod. The Service
+waits for both containers to be ready. The certificate controller syncs
+the signer and serving Secrets before its first successful readiness check.
+Externally supplied HTTPS serving certificates must be valid for server
+authentication and include a verifiable DNS or IP subject alternative name.
+
+Startup and liveness use each container's `/healthz`. The two HTTPS proxies
+become unready before draining requests on shutdown. The proxy-agent reloads
+its certificate, key, and CA for new connections without restarting.
+
+The `proxy-agent` image must support `--enable-tls-certificate-reload` and
+the ANP health endpoints provided by ANP v0.37.3. The `addon-agent` image
+must provide `/agent` with `--proxy-agent-health-port` and `/readyz`.
+When the manager uses `spec.proxyAgent.image` for both containers, that
+image must meet both requirements.
+
+Each `spec.proxyAgent.additionalArgs` entry is one argument, for example
+`--health-server-port=8088`. The agent runs as a non-root user, so choose
+ports it can bind without extra capabilities. For compatibility with older
+charts, the manager interprets surrounding whitespace, outer quotes and
+trailing YAML comments before using an argument for the probes and the
+agent. For example, `--keepalive-time=30s # tuned` sets a 30-second interval.
+
+For a loopback-only health listener, set `--health-server-host=127.0.0.1`
+in `spec.proxyAgent.additionalArgs` for the agent or `--health-bind-address=127.0.0.1`
+in `spec.proxyServer.additionalArgs` for the server. The kubelet runs BusyBox
+`wget` inside that ANP container. The bundled image includes it.
+
+The proxy-server health port defaults to 8092. `spec.deploy.ports.healthServer`
+changes that default, and `--health-port` in `spec.proxyServer.additionalArgs`
+takes precedence. The other `spec.deploy.ports` fields do not change the
+listener or Service ports. The in-cluster Service forwards proxy traffic
+to port 8090. The default Services and PortForward use port 8091 for agent
+connections. In PortForward mode, the agent chart checks that the final
+`serviceEntryPointPort` is 8091 after applying any cluster-specific overrides
+from AddOnDeploymentConfig. A `Hostname` entrypoint can route to a custom
+`--agent-port`.
+For an existing LoadBalancer Service, `entrypoint.port` selects the Service
+port and `--agent-port` must match its TCP target. For example, a Service
+that forwards port 443 to 9091 uses `entrypoint.port: 443` and `--agent-port=9091`.
+The hub controller rechecks a missing LoadBalancer address or a mismatched
+target port every 30 seconds. The add-on framework retries agent ManifestWork
+updates independently. An agent may wait several minutes for the next retry
+or the framework's 10-minute informer resync.
+With `networkPolicies.enabled=true`, the chart's hub NetworkPolicy allows
+ingress to proxy-server Pods on TCP ports 8090 and 8091. Both `Hostname`
+and `LoadBalancerService` entrypoints need an additional ingress rule
+when agents connect to a custom Pod port such as 9091.
+
+When `spec.proxyServer.entrypoint` is omitted, agents use the in-cluster
+Service, for example `proxy-entrypoint.open-cluster-management-addon:8091`.
+
+If the entrypoint cannot be resolved, the manager renews the proxy-server,
+agent-server and proxy-client certificates using the SANs from a serving
+certificate mounted by that configuration's Deployment. The manager checks
+the issuing CA and Service names before reusing those SANs. The certificate
+does not distinguish the entrypoint address from additional SANs. Changes
+to `spec.authentication.signer.selfSigned.additionalSANs`
+take effect when the entrypoint resolves. If no previous names can be
+verified, renewal waits. The user-server certificate has its own names and
+can still be renewed.
+
+Each ManagedProxyConfiguration owns the certificate Secrets it creates.
+If two configurations request the same Secret, the current owner keeps it
+while it still requests it. Otherwise the oldest configuration takes over,
+with ties broken by name. This also lets a named configuration take over a
+legacy Secret owned by `cluster-proxy` once the default configuration no
+longer requests it. The manager repairs ownership even while waiting for a
+LoadBalancer address. It adopts an ownerless TLS Secret only if the current
+CA signed its leaf certificate.
+
+Within one configuration, two certificates can share a Secret only when
+their key usage and SANs match. For example, setting
+`signingProxyServerSecretName` to `cluster-proxy-user-serving-cert` while
+user-server is enabled causes a conflict if their SANs differ. The manager
+reports `SecretConflict`, leaves the shared Secret and Deployment unchanged,
+and retries after one minute. Other certificates can still rotate. If the
+SAN comparison needs a pending LoadBalancer address, the manager leaves
+the shared Secret untouched and rechecks the address every 30 seconds.
 
 ## Getting started
 
