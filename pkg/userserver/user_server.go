@@ -168,24 +168,23 @@ func (k *userServer) validateConfig() (utils.FileSnapshot, error) {
 	return files, err
 }
 
+func (k *userServer) proxyServerAddress() string {
+	return net.JoinHostPort(k.proxyServerHost, strconv.Itoa(k.proxyServerPort))
+}
+
 func (k *userServer) init(
 	ctx context.Context,
 	kubeClient kubernetes.Interface,
 	addonClient addonclient.Interface,
 	podNamespace string,
+	proxyTLSCfg *tls.Config,
 ) error {
-	proxyTLSCfg, roots, err := k.loadClientTLS()
-	if err != nil {
-		return err
-	}
-	k.serviceProxyRootCA = roots
-
 	k.getTunnel = func(tunnelCtx context.Context) (konnectivity.Tunnel, error) {
 		// instantiate a gprc proxy dialer
 		tunnel, err := konnectivity.CreateSingleUseGrpcTunnelWithContext(
 			ctx,
 			tunnelCtx,
-			net.JoinHostPort(k.proxyServerHost, strconv.Itoa(k.proxyServerPort)),
+			k.proxyServerAddress(),
 			grpc.WithTransportCredentials(grpccredentials.NewTLS(proxyTLSCfg)),
 			grpc.WithKeepaliveParams(keepalive.ClientParameters{
 				Time: time.Minute * 10,
@@ -204,6 +203,7 @@ func (k *userServer) init(
 	// Start the service allowlist watcher. The watcher enforces default-deny:
 	// only services listed in the ConfigMap are reachable via the service proxy
 	// path. Kube-apiserver proxy requests are not subject to this check.
+	var err error
 	k.serviceAllowlist, err = startServiceAllowlistWatcher(ctx, kubeClient, podNamespace, k.exposedServicesConfigMap)
 	if err != nil {
 		return fmt.Errorf("failed to start service allowlist watcher: %w", err)
@@ -383,7 +383,12 @@ func (k *userServer) Run(ctx context.Context) error {
 		return err
 	}
 
-	if err = k.init(runCtx, kubeClient, addonClient, podNamespace); err != nil {
+	proxyTLSCfg, roots, err := k.loadClientTLS()
+	if err != nil {
+		return err
+	}
+	k.serviceProxyRootCA = roots
+	if err = k.init(runCtx, kubeClient, addonClient, podNamespace, proxyTLSCfg); err != nil {
 		return err
 	}
 	defer k.transportPool.closeAll()
@@ -393,7 +398,7 @@ func (k *userServer) Run(ctx context.Context) error {
 		return err
 	}
 
-	healthServer := utils.NewHealthProbeServer(":8000")
+	healthServer := utils.NewHealthProbeServer(":8000", proxyServerReadiness(k.proxyServerAddress(), proxyTLSCfg))
 	publicServer := utils.NewProxyHTTPServer(fmt.Sprintf(":%d", k.serverPort), tlsConfig, k)
 
 	klog.Infof("starting user HTTPS server on %d and health server on 8000", k.serverPort)
