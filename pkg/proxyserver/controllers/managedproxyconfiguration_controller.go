@@ -24,6 +24,7 @@ import (
 	"github.com/openshift/library-go/pkg/crypto"
 	"github.com/openshift/library-go/pkg/operator/events"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -141,7 +142,11 @@ func (c *ManagedProxyConfigurationReconciler) Reconcile(ctx context.Context, req
 
 	certificates, failureReason, reconcileErr := c.reconcileResources(ctx, config)
 	statusErr := c.refreshStatus(ctx, config, failureReason, reconcileErr, certificates)
-	if statusErr == nil && errors.Is(reconcileErr, errLoadBalancerPending) {
+	if statusErr != nil && errors.Is(reconcileErr, reconcile.TerminalError(nil)) {
+		// A terminal configuration error must not suppress retries of failed status writes.
+		return reconcile.Result{}, statusErr
+	}
+	if statusErr == nil && (errors.Is(reconcileErr, errLoadBalancerPending) || errors.Is(reconcileErr, util.ErrLoadBalancerPort)) {
 		return reconcile.Result{RequeueAfter: loadBalancerRetryInterval}, nil
 	}
 	if failureReason == secretConflictReason && statusErr == nil {
@@ -159,7 +164,7 @@ func (c *ManagedProxyConfigurationReconciler) reconcileResources(ctx context.Con
 	if err != nil {
 		return secrets.conflicts, "CertificateRotationFailed", err
 	}
-	entrypoint, _, err := c.ensureEntrypoint(config)
+	entrypoint, loadBalancer, err := c.ensureEntrypoint(config)
 	if err != nil {
 		if errors.Is(err, reconcile.TerminalError(nil)) {
 			return secrets.conflicts, "InvalidProxyServerConfiguration", err
@@ -179,8 +184,11 @@ func (c *ManagedProxyConfigurationReconciler) reconcileResources(ctx context.Con
 		}
 	}
 
-	modified, err := c.deployProxyServer(config)
+	modified, err := c.deployProxyServer(config, loadBalancer)
 	if err != nil {
+		if errors.Is(err, reconcile.TerminalError(nil)) || errors.Is(err, util.ErrLoadBalancerPort) {
+			return certificates, "InvalidProxyServerConfiguration", err
+		}
 		return certificates, "DeploymentFailed", fmt.Errorf("failed to deploy proxy server: %w", err)
 	}
 	if !modified {
@@ -189,16 +197,12 @@ func (c *ManagedProxyConfigurationReconciler) reconcileResources(ctx context.Con
 	return certificates, "", nil
 }
 
-func (c *ManagedProxyConfigurationReconciler) deployProxyServer(config *proxyv1alpha1.ManagedProxyConfiguration) (bool, error) {
+func (c *ManagedProxyConfigurationReconciler) deployProxyServer(config *proxyv1alpha1.ManagedProxyConfiguration, loadBalancer *corev1.Service) (bool, error) {
 	caData := c.SelfSigner.CAData()
 	certHash, err := c.proxyServerCertificateHash(config, caData)
 	if err != nil {
 		return false, err
 	}
-	deployment := newProxyServerDeployment(config, c.imagePullPolicy, c.tlsConfig)
-	// The proxy-server loads its certificates at startup, so Secret updates must change the Pod template.
-	deployment.Spec.Template.Annotations = map[string]string{common.AnnotationKeyServingCertHash: certHash}
-
 	var resources []client.Object
 	// Helm manages the ServiceAccount shared by the hub components.
 	if config.Spec.ProxyServer.Namespace != c.hubNamespace {
@@ -207,10 +211,15 @@ func (c *ManagedProxyConfigurationReconciler) deployProxyServer(config *proxyv1a
 	resources = append(resources,
 		newProxyService(config),
 		newProxySecret(config, caData),
-		deployment,
 		newProxyServerRole(config),
 		newProxyServerRoleBinding(config),
 	)
+	deployment, configErr := newProxyServerDeployment(config, c.imagePullPolicy, c.tlsConfig, loadBalancer)
+	if configErr == nil {
+		// The proxy-server loads its certificates at startup, so Secret updates must change the Pod template.
+		deployment.Spec.Template.Annotations = map[string]string{common.AnnotationKeyServingCertHash: certHash}
+		resources = append(resources, deployment)
+	}
 	anyCreated := false
 	createdKinds := sets.NewString()
 	anyUpdated := false
@@ -246,7 +255,48 @@ func (c *ManagedProxyConfigurationReconciler) deployProxyServer(config *proxyv1a
 		c.EventRecorder.ForComponent("ClusterManagementAddonReconciler").
 			Eventf("ProxyServerUpdated", "Resources are updated: %v", updatedKinds)
 	}
-	return anyCreated || anyUpdated, nil
+	if configErr != nil {
+		// Roll new certificates on the last working Pod template.
+		rotated, err := c.refreshServingCertHash(config, certHash)
+		if err != nil {
+			return false, err
+		}
+		anyUpdated = anyUpdated || rotated
+		if !errors.Is(configErr, util.ErrLoadBalancerPort) {
+			return anyCreated || anyUpdated, reconcile.TerminalError(configErr)
+		}
+	}
+	return anyCreated || anyUpdated, configErr
+}
+
+func (c *ManagedProxyConfigurationReconciler) refreshServingCertHash(config *proxyv1alpha1.ManagedProxyConfiguration, hash string) (bool, error) {
+	// Use the same uncached read as ensure, without starting a Deployment informer.
+	raw := &unstructured.Unstructured{}
+	raw.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
+	key := client.ObjectKey{Namespace: config.Spec.ProxyServer.Namespace, Name: config.Name}
+	if err := c.Get(context.TODO(), key, raw); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	current := &appsv1.Deployment{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, current); err != nil {
+		return false, err
+	}
+	if current.DeletionTimestamp != nil || checkDeploymentOwner(current, config) != nil || current.Spec.Template.Annotations[common.AnnotationKeyServingCertHash] == hash {
+		return false, nil
+	}
+
+	updated := current.DeepCopy()
+	if updated.Spec.Template.Annotations == nil {
+		updated.Spec.Template.Annotations = make(map[string]string)
+	}
+	updated.Spec.Template.Annotations[common.AnnotationKeyServingCertHash] = hash
+	// The template no longer matches the last fully rendered manifest.
+	delete(updated.Annotations, common.AnnotationKeyRenderedHash)
+	patch := client.MergeFromWithOptions(current, client.MergeFromWithOptimisticLock{})
+	if err := c.Patch(context.TODO(), updated, patch); err != nil {
+		return false, fmt.Errorf("refresh proxy-server serving certificate hash: %w", err)
+	}
+	return true, nil
 }
 
 func (c *ManagedProxyConfigurationReconciler) proxyServerCertificateHash(config *proxyv1alpha1.ManagedProxyConfiguration, caData []byte) (string, error) {

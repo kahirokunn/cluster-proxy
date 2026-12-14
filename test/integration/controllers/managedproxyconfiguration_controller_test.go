@@ -176,6 +176,47 @@ var _ = Describe("ManagedProxyConfigurationReconciler Test", func() {
 			}, timeout, interval).Should(Succeed())
 		})
 
+		It("reports invalid listener settings and clears the error after correction", func() {
+			updateListeners := func(entrypointPort int32, args ...string) {
+				Eventually(func() error {
+					if err := ctrlClient.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+						return err
+					}
+					config.Spec.ProxyServer.Entrypoint.Port = entrypointPort
+					config.Spec.ProxyServer.AdditionalArgs = args
+					return ctrlClient.Update(ctx, config)
+				}, timeout, interval).Should(Succeed())
+			}
+			deploymentCondition := func() (*metav1.Condition, error) {
+				current := &proxyv1alpha1.ManagedProxyConfiguration{}
+				if err := ctrlClient.Get(ctx, client.ObjectKeyFromObject(config), current); err != nil {
+					return nil, err
+				}
+				return meta.FindStatusCondition(current.Status.Conditions, proxyv1alpha1.ConditionTypeProxyServerDeployed), nil
+			}
+
+			updateListeners(8091, "--agent-port=9091")
+			Eventually(deploymentCondition, timeout, interval).Should(And(
+				HaveField("Status", metav1.ConditionFalse),
+				HaveField("Reason", "InvalidProxyServerConfiguration"),
+				HaveField("ObservedGeneration", config.Generation),
+				HaveField("Message", ContainSubstring("PortForward")),
+			))
+			updateListeners(8091, "--health-port=8095")
+			Eventually(deploymentCondition, timeout, interval).Should(And(
+				HaveField("Status", metav1.ConditionFalse),
+				HaveField("Reason", "InvalidProxyServerConfiguration"),
+				HaveField("ObservedGeneration", config.Generation),
+				HaveField("Message", ContainSubstring("8095")),
+			))
+			// The agent chart checks the effective PortForward port after cluster overrides.
+			updateListeners(9091, "--health-port=8900")
+			Eventually(deploymentCondition, timeout, interval).Should(And(
+				HaveField("Status", metav1.ConditionTrue),
+				HaveField("ObservedGeneration", config.Generation),
+			))
+		})
+
 		It("Should have a proxy server deployed correctly with node selector, toleration and replicas", func() {
 			nodeSelector := map[string]string{"dev": "prod"}
 			tolerations := []corev1.Toleration{

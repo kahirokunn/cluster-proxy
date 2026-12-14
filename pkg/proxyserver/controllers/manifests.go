@@ -4,18 +4,22 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 
+	"github.com/spf13/pflag"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
+	"open-cluster-management.io/cluster-proxy/pkg/util"
 	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 )
 
@@ -85,7 +89,54 @@ func newProxyService(config *proxyv1alpha1.ManagedProxyConfiguration) *corev1.Se
 	}
 }
 
-func newProxyServerDeployment(config *proxyv1alpha1.ManagedProxyConfiguration, imagePullPolicy string, tlsConfig *sdktls.TLSConfig) *appsv1.Deployment {
+func newProxyServerDeployment(config *proxyv1alpha1.ManagedProxyConfiguration, imagePullPolicy string, tlsConfig *sdktls.TLSConfig, loadBalancer *corev1.Service) (*appsv1.Deployment, error) {
+	args := proxyServerArgs(config, tlsConfig)
+	flags := pflag.NewFlagSet("proxy-server", pflag.ContinueOnError)
+	flags.ParseErrorsAllowlist.UnknownFlags = true
+	healthPort := flags.Int32("health-port", 8092, "")
+	bind := flags.String("health-bind-address", "", "")
+	serverPort := flags.Int32("server-port", 8090, "")
+	adminPort := flags.Int32("admin-port", 8095, "")
+	if err := flags.Parse(args); err != nil {
+		return nil, fmt.Errorf("proxy-server flags: %w", err)
+	}
+	agentPort, err := util.ProxyServerAgentPort(&config.Spec.ProxyServer, loadBalancer)
+	if err != nil {
+		return nil, err
+	}
+	used := make(map[int32]string)
+	for _, listener := range []struct {
+		flag string
+		port int32
+	}{
+		{"--server-port", *serverPort},
+		{"--agent-port", agentPort},
+		{"--admin-port", *adminPort},
+		{"--health-port", *healthPort},
+	} {
+		if listener.port < 1024 || listener.port > 49151 {
+			return nil, fmt.Errorf("proxy-server %s=%d outside ANP range 1024-49151", listener.flag, listener.port)
+		}
+		if other, ok := used[listener.port]; ok {
+			return nil, fmt.Errorf("proxy-server %s and %s share port %d", other, listener.flag, listener.port)
+		}
+		used[listener.port] = listener.flag
+	}
+	if *serverPort != 8090 {
+		return nil, fmt.Errorf("--server-port=%d must match the in-cluster Service target port 8090", *serverPort)
+	}
+	health := corev1.ProbeHandler{}
+	switch *bind {
+	case "", "0.0.0.0", "::":
+		health.HTTPGet = &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(*healthPort)}
+	case "localhost", "127.0.0.1", "::1":
+		// The kubelet cannot reach a loopback listener via the Pod IP.
+		addr := net.JoinHostPort(*bind, strconv.Itoa(int(*healthPort)))
+		health.Exec = &corev1.ExecAction{Command: []string{"wget", "-q", "-Y", "off", "-O", "-", "http://" + addr + "/healthz"}}
+	default:
+		return nil, fmt.Errorf("--health-bind-address must be a wildcard or loopback address")
+	}
+
 	deployAnnotations := map[string]string{}
 	if hash := tlsConfigHash(tlsConfig); hash != "" {
 		deployAnnotations[common.AnnotationKeyTLSConfigHash] = hash
@@ -137,7 +188,19 @@ func newProxyServerDeployment(config *proxyv1alpha1.ManagedProxyConfiguration, i
 							},
 							// TLS configuration from ocm-tls-profile ConfigMap is injected
 							// via proxyServerArgs (both --cipher-suites and --tls-min-version)
-							Args: proxyServerArgs(config, tlsConfig),
+							Args: args,
+							StartupProbe: &corev1.Probe{
+								ProbeHandler: health, PeriodSeconds: 5, TimeoutSeconds: 2, FailureThreshold: 60,
+							},
+							LivenessProbe: &corev1.Probe{
+								ProbeHandler: health, PeriodSeconds: 10, TimeoutSeconds: 2, FailureThreshold: 3,
+							},
+							// ANP starts /healthz after binding both gRPC listeners.
+							// /readyz would block the first agent from reaching the Service.
+							// A TCP probe can succeed while the process is hung.
+							ReadinessProbe: &corev1.Probe{
+								ProbeHandler: health, PeriodSeconds: 2, TimeoutSeconds: 2, FailureThreshold: 2,
+							},
 							SecurityContext: &corev1.SecurityContext{
 								Capabilities: &corev1.Capabilities{
 									Drop: []corev1.Capability{"ALL"},
@@ -197,7 +260,7 @@ func newProxyServerDeployment(config *proxyv1alpha1.ManagedProxyConfiguration, i
 				},
 			},
 		},
-	}
+	}, nil
 }
 
 func newProxyServerRole(config *proxyv1alpha1.ManagedProxyConfiguration) *rbacv1.Role {
@@ -243,7 +306,7 @@ func newProxyServerRoleBinding(config *proxyv1alpha1.ManagedProxyConfiguration) 
 }
 
 func proxyServerArgs(config *proxyv1alpha1.ManagedProxyConfiguration, tlsConfig *sdktls.TLSConfig) []string {
-	args := append([]string{
+	args := []string{
 		"--server-count=" + strconv.Itoa(int(config.Spec.ProxyServer.Replicas)),
 		"--proxy-strategies=destHost",
 		"--server-ca-cert=/etc/server-ca-pki/ca.crt",
@@ -252,7 +315,11 @@ func proxyServerArgs(config *proxyv1alpha1.ManagedProxyConfiguration, tlsConfig 
 		"--cluster-ca-cert=/etc/server-ca-pki/ca.crt",
 		"--cluster-cert=/etc/agent-pki/tls.crt",
 		"--cluster-key=/etc/agent-pki/tls.key",
-	}, config.Spec.ProxyServer.AdditionalArgs...)
+	}
+	if deploy := config.Spec.Deploy; deploy != nil && deploy.Ports.HealthServer != 0 {
+		args = append(args, fmt.Sprintf("--health-port=%d", deploy.Ports.HealthServer))
+	}
+	args = append(args, config.Spec.ProxyServer.AdditionalArgs...)
 
 	if tlsConfig != nil {
 		if len(tlsConfig.CipherSuites) > 0 {

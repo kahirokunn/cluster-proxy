@@ -36,18 +36,18 @@ func TestProxyServerRolloutAfterHostnameCertificateRotation(t *testing.T) {
 	_, err := r.ensureRotation(ctx, config, "")
 	requireNoError(t, err)
 	syncCertificateCache(t, r)
-	oldDeployment := newProxyServerDeployment(config, r.imagePullPolicy, nil)
+	oldDeployment := testProxyServerDeployment(t, config, r.imagePullPolicy)
 	created, _, err := r.ensure(config, appsv1.SchemeGroupVersion.WithKind("Deployment"), oldDeployment)
 	requireNoError(t, err)
 	assert.True(t, created)
 
 	// An existing Deployment without the fingerprint is updated once, even with an unchanged image and generation.
-	modified, err := r.deployProxyServer(config)
+	modified, err := r.deployProxyServer(config, nil)
 	requireNoError(t, err)
 	assert.True(t, modified)
 	before := getCertificateRolloutDeployment(t, r, config)
 	assert.NotEmpty(t, before.Spec.Template.Annotations[common.AnnotationKeyServingCertHash])
-	modified, err = r.deployProxyServer(config)
+	modified, err = r.deployProxyServer(config, nil)
 	requireNoError(t, err)
 	assert.False(t, modified)
 
@@ -71,7 +71,7 @@ func TestProxyServerRolloutAfterHostnameCertificateRotation(t *testing.T) {
 	}
 
 	// Keep the informer stale: deployment must use the certificates just written to the API.
-	modified, err = r.deployProxyServer(config)
+	modified, err = r.deployProxyServer(config, nil)
 	requireNoError(t, err)
 	assert.True(t, modified)
 	after := getCertificateRolloutDeployment(t, r, config)
@@ -83,7 +83,7 @@ func TestProxyServerRolloutAfterHostnameCertificateRotation(t *testing.T) {
 	syncCertificateCache(t, r)
 	_, err = r.ensureRotation(ctx, config, address)
 	requireNoError(t, err)
-	modified, err = r.deployProxyServer(config)
+	modified, err = r.deployProxyServer(config, nil)
 	requireNoError(t, err)
 	assert.False(t, modified)
 	assert.Equal(t, after, getCertificateRolloutDeployment(t, r, config))
@@ -109,7 +109,7 @@ func TestProxyServerRolloutForServingCertificateChanges(t *testing.T) {
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			r, config, native := newCertificateRolloutReconciler(t)
-			modified, err := r.deployProxyServer(config)
+			modified, err := r.deployProxyServer(config, nil)
 			requireNoError(t, err)
 			assert.True(t, modified)
 			before := getCertificateRolloutDeployment(t, r, config)
@@ -131,7 +131,7 @@ func TestProxyServerRolloutForServingCertificateChanges(t *testing.T) {
 				requireNoError(t, err)
 			}
 
-			modified, err = r.deployProxyServer(config)
+			modified, err = r.deployProxyServer(config, nil)
 			requireNoError(t, err)
 			assert.Equal(t, tc.wantRollout, modified)
 			after := getCertificateRolloutDeployment(t, r, config)
@@ -141,11 +141,43 @@ func TestProxyServerRolloutForServingCertificateChanges(t *testing.T) {
 			} else {
 				assert.Equal(t, before, after)
 			}
-			modified, err = r.deployProxyServer(config)
+			modified, err = r.deployProxyServer(config, nil)
 			requireNoError(t, err)
 			assert.False(t, modified)
 		})
 	}
+}
+
+func TestInvalidListenerDoesNotBlockServingCertificateRotation(t *testing.T) {
+	ctx := t.Context()
+	r, config, native := newCertificateRolloutReconciler(t)
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(config)}
+	_, err := r.Reconcile(ctx, req)
+	requireNoError(t, err)
+	before := getCertificateRolloutDeployment(t, r, config)
+
+	requireNoError(t, r.Get(ctx, req.NamespacedName, config))
+	config.Spec.ProxyServer.AdditionalArgs = []string{"--health-port=8095"}
+	config.Generation++
+	requireNoError(t, r.Update(ctx, config))
+	secrets := native.CoreV1().Secrets(config.Spec.ProxyServer.Namespace)
+	requireNoError(t, secrets.Delete(ctx, "proxy-server", metav1.DeleteOptions{}))
+	_, err = r.Reconcile(ctx, req)
+	assert.ErrorContains(t, err, "8095")
+	assert.ErrorIs(t, err, reconcile.TerminalError(nil))
+	after := getCertificateRolloutDeployment(t, r, config)
+	assert.NotEqual(t, before.Spec.Template.Annotations[common.AnnotationKeyServingCertHash], after.Spec.Template.Annotations[common.AnnotationKeyServingCertHash])
+	assert.Equal(t, before.Spec.Template.Spec, after.Spec.Template.Spec)
+
+	requireNoError(t, r.Get(ctx, req.NamespacedName, config))
+	assert.Equal(t, metav1.ConditionTrue, statusCondition(t, config, proxyv1alpha1.ConditionTypeProxyServerSecretSigned).Status)
+	assert.Equal(t, "InvalidProxyServerConfiguration", statusCondition(t, config, proxyv1alpha1.ConditionTypeProxyServerDeployed).Reason)
+	version := config.ResourceVersion
+	_, err = r.Reconcile(ctx, req)
+	assert.ErrorIs(t, err, reconcile.TerminalError(nil))
+	assert.Equal(t, after, getCertificateRolloutDeployment(t, r, config))
+	requireNoError(t, r.Get(ctx, req.NamespacedName, config))
+	assert.Equal(t, version, config.ResourceVersion)
 }
 
 func TestDeletedConfigurationIgnoresLateSecretEvents(t *testing.T) {
@@ -175,7 +207,7 @@ func TestProxyServerCertificateReadFailurePreservesDeployment(t *testing.T) {
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			r, config, native := newCertificateRolloutReconciler(t)
-			_, err := r.deployProxyServer(config)
+			_, err := r.deployProxyServer(config, nil)
 			requireNoError(t, err)
 			before := getCertificateRolloutDeployment(t, r, config)
 			if tc.denyRead {
@@ -192,7 +224,7 @@ func TestProxyServerCertificateReadFailurePreservesDeployment(t *testing.T) {
 				requireNoError(t, err)
 			}
 
-			modified, err := r.deployProxyServer(config)
+			modified, err := r.deployProxyServer(config, nil)
 			assert.ErrorContains(t, err, tc.wantError)
 			assert.False(t, modified)
 			assert.Equal(t, before, getCertificateRolloutDeployment(t, r, config))
@@ -221,6 +253,7 @@ func newCertificateRolloutReconciler(t *testing.T) (*ManagedProxyConfigurationRe
 	}
 	objects = append(objects, &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Namespace: config.Spec.ProxyServer.Namespace, Name: "proxy-agent-entrypoint"},
+		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 8091}}},
 		Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
 			Ingress: []corev1.LoadBalancerIngress{{Hostname: "proxy.elb.ap-northeast-1.amazonaws.com"}},
 		}},

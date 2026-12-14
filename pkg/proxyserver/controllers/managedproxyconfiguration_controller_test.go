@@ -19,14 +19,14 @@ import (
 
 func TestRenderedResourceHashChangesWithRenderedContent(t *testing.T) {
 	config := newTestConfig(3)
-	baseline, err := renderedResourceHash(newProxyServerDeployment(config, "IfNotPresent", nil))
+	baseline, err := renderedResourceHash(testProxyServerDeployment(t, config, "IfNotPresent"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	changed := config.DeepCopy()
 	changed.Spec.ProxyServer.Image = "example.invalid/cluster-proxy:new"
-	updated, err := renderedResourceHash(newProxyServerDeployment(changed, "IfNotPresent", nil))
+	updated, err := renderedResourceHash(testProxyServerDeployment(t, changed, "IfNotPresent"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestRenderedResourceHashChangesWithRoleRules(t *testing.T) {
 }
 
 func TestRenderedResourceHashIgnoresMetadata(t *testing.T) {
-	deploy := newProxyServerDeployment(newTestConfig(3), "IfNotPresent", nil)
+	deploy := testProxyServerDeployment(t, newTestConfig(3), "IfNotPresent")
 	baseline, err := renderedResourceHash(deploy)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestEnsureUpdatesRenderedDeploymentWithoutGenerationChange(t *testing.T) {
 	config.Spec.ProxyServer.Namespace = "proxy-system"
 	config.Spec.ProxyServer.Image = "example.invalid/cluster-proxy:old"
 
-	existing := newProxyServerDeployment(config, "IfNotPresent", nil)
+	existing := testProxyServerDeployment(t, config, "IfNotPresent")
 	existingHash, err := renderedResourceHash(existing)
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestEnsureUpdatesRenderedDeploymentWithoutGenerationChange(t *testing.T) {
 
 	changed := config.DeepCopy()
 	changed.Spec.ProxyServer.Image = "example.invalid/cluster-proxy:new"
-	desired := newProxyServerDeployment(changed, "IfNotPresent", nil)
+	desired := testProxyServerDeployment(t, changed, "IfNotPresent")
 	desiredHash, err := renderedResourceHash(desired)
 	if err != nil {
 		t.Fatal(err)
