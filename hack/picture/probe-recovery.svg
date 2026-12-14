@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="596" viewBox="0 0 1000 596" role="img" aria-labelledby="title desc">
+  <title id="title">Proxy-server outages before and after the probe changes</title>
+  <desc id="desc">Before the probe changes, healthy local processes could keep the agent and user Pods Ready with zero proxy-servers. With independent readiness checks, the last disconnection makes proxy-agent and user-server unready. Reconnection restores readiness without restarts.</desc>
+  <style>
+    text {font-family: Arial, Helvetica, sans-serif; fill: #122d48}
+    .title {font-size: 28px; font-weight: bold}
+    .note {font-size: 18px; fill: #445d73}
+    .label {font-size: 19px; font-weight: bold}
+    .stage {font-size: 20px; font-weight: bold; text-anchor: middle}
+    .status {font-size: 18px; font-weight: bold}
+    .group {font-size: 15px; font-weight: bold; letter-spacing: 1.2px; fill: #4c6279}
+    .arrow {fill: none; stroke: #66829c; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round}
+    .line {stroke: #d9e3ee; fill: none}
+  </style>
+  <defs>
+    <g id="ready">
+      <rect x="-72" y="-17" width="144" height="34" rx="17" fill="#e2f6ee"/>
+      <path d="M-47 0l5 5 10-11" stroke="#07745c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      <text x="-20" y="6" class="status" style="fill:#08634f">Ready</text>
+    </g>
+    <g id="missed">
+      <rect x="-72" y="-17" width="144" height="34" rx="17" fill="#ffebc8"/>
+      <path d="M-40 -10l11 19h-22z" fill="#985111"/>
+      <path d="M-40 -4v6m0 2v2" stroke="#fff" stroke-width="2"/>
+      <text x="-20" y="6" class="status" style="fill:#803d00">Ready</text>
+    </g>
+    <g id="unready">
+      <rect x="-72" y="-17" width="144" height="34" rx="17" fill="#ffe3dc"/>
+      <path d="M-55 -5l10 10m0-10-10 10" stroke="#b03624" stroke-width="3" stroke-linecap="round" fill="none"/>
+      <text x="-33" y="6" class="status" style="fill:#a63121">NotReady</text>
+    </g>
+    <g id="pair">
+      <rect width="40" height="25" rx="5"/>
+      <path stroke="#fff" stroke-width="3" d="M8 9h24M8 16h18"/>
+    </g>
+  </defs>
+  <rect width="1000" height="596" rx="18" fill="#fff"/>
+  <text class="title" x="30" y="43">What happens when all proxy-servers go offline?</text>
+  <text class="note" x="30" y="75">The agent and user Pods start ready. Only the number of available proxy-servers changes.</text>
+  <rect x="22" y="100" width="956" height="407" rx="16" fill="#f6f9fc" stroke="#d9e3ee"/>
+  <rect x="590" y="101" width="185" height="405" fill="#fff4ef"/>
+  <text class="group" x="43" y="145">PROXY-SERVERS</text>
+  <text class="note" x="43" y="176">Available replicas</text>
+
+  <g fill="#2563ba">
+    <use xlink:href="#pair" x="265" y="121"/>
+    <use xlink:href="#pair" x="315" y="121"/>
+    <use xlink:href="#pair" x="451" y="121"/>
+    <use xlink:href="#pair" x="824" y="121"/>
+    <use xlink:href="#pair" x="874" y="121"/>
+  </g>
+  <g fill="#a4b4c7">
+    <use xlink:href="#pair" x="501" y="121"/>
+    <use xlink:href="#pair" x="638" y="121"/>
+    <use xlink:href="#pair" x="688" y="121"/>
+  </g>
+  <path class="arrow" d="M379 134h40m-8-7 8 7-8 7m154-7h40m-8-7 8 7-8 7m155-7h40m-8-7 8 7-8 7"/>
+  <text class="stage" x="310" y="177">2 online</text>
+  <text class="stage" x="496" y="177">1 online</text>
+  <text class="stage" x="683" y="177" style="fill:#a63121">0 online</text>
+  <text class="stage" x="869" y="177">2 restored</text>
+  <path class="line" d="M22 195H978M22 351H978"/>
+  <text class="group" x="43" y="225" style="fill:#9c4812">BEFORE</text>
+  <text class="label" x="43" y="269">proxy-agent</text>
+  <text class="label" x="43" y="322">user-server</text>
+  <text class="group" x="43" y="381" style="fill:#08634f">AFTER</text>
+  <text class="label" x="43" y="425">proxy-agent</text>
+  <text class="label" x="43" y="478">user-server</text>
+  <g transform="translate(310 0)">
+    <use xlink:href="#ready" y="263"/>
+    <use xlink:href="#ready" y="316"/>
+    <use xlink:href="#ready" y="419"/>
+    <use xlink:href="#ready" y="472"/>
+  </g>
+  <g transform="translate(496 0)">
+    <use xlink:href="#ready" y="263"/>
+    <use xlink:href="#ready" y="316"/>
+    <use xlink:href="#ready" y="419"/>
+    <use xlink:href="#ready" y="472"/>
+  </g>
+  <g transform="translate(683 0)">
+    <use xlink:href="#missed" y="263"/>
+    <use xlink:href="#missed" y="316"/>
+    <use xlink:href="#unready" y="419"/>
+    <use xlink:href="#unready" y="472"/>
+  </g>
+  <g transform="translate(869 0)">
+    <use xlink:href="#ready" y="263"/>
+    <use xlink:href="#ready" y="316"/>
+    <use xlink:href="#ready" y="419"/>
+    <use xlink:href="#ready" y="472"/>
+  </g>
+  <text class="label" x="30" y="543">Both Pods used to report Ready even when they could no longer forward requests.</text>
+  <text class="note" x="30" y="573">Now only these two containers lose readiness. Both recover on reconnection without a restart.</text>
+</svg>

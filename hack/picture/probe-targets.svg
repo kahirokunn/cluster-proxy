@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="792" viewBox="0 0 1000 792" role="img" aria-labelledby="title desc">
+  <title id="title">Before and after the probe changes</title>
+  <desc id="desc">Previously, the kubelet checked proxy-agent liveness on addon-agent port 8888. It now probes proxy-agent on 8093 and addon-agent on 8888 independently. The other containers also check their own readiness before accepting traffic.</desc>
+  <style>
+    text {font-family: Arial, Helvetica, sans-serif; fill: #122d48}
+    .title {font-size: 28px; font-weight: bold}
+    .heading {font-size: 23px; font-weight: bold}
+    .label {font-size: 19px; font-weight: bold}
+    .note {font-size: 18px; fill: #405970}
+    .detail {font-size: 17px; fill: #405970}
+    .mono {font: 17px Consolas, "Liberation Mono", monospace}
+    .old {fill: #9c4812}
+    .new {fill: #08634f}
+    .rule {fill: none; stroke: #d2dfeb; stroke-width: 1.5}
+  </style>
+  <rect width="1000" height="792" rx="18" fill="#fff"/>
+  <text class="title" x="28" y="43">Which container answers the kubelet?</text>
+  <text class="note" x="28" y="75">The two agent containers share a Pod IP. The probe port determines which process responds.</text>
+
+  <g transform="translate(20 100)">
+    <rect width="470" height="354" rx="16" fill="#fff6ec" stroke="#ebc8a3"/>
+    <text class="heading old" x="20" y="36">Before</text>
+    <text class="note" x="450" y="35" text-anchor="end">Liveness via addon-agent</text>
+    <rect x="18" y="54" width="434" height="52" rx="9" fill="#223e5a"/>
+    <text x="235" y="87" text-anchor="middle" class="label" style="fill:#fff">Kubelet</text>
+    <path d="M122 106v13q0 10 10 10h206q10 0 10 10v12" fill="none" stroke="#b55411" stroke-width="3"/>
+    <path d="M341 150h14l-7 12z" fill="#b55411"/>
+    <rect x="143" y="115" width="184" height="27" rx="5" fill="#fff6ec"/>
+    <text class="detail old" x="235" y="135" text-anchor="middle">proxy-agent liveness</text>
+    <rect x="18" y="162" width="208" height="104" rx="10" fill="#fff" stroke="#b2bfcb" stroke-dasharray="6 4" stroke-width="1.5"/>
+    <rect x="244" y="162" width="208" height="104" rx="10" fill="#fff" stroke="#ce7d3b" stroke-width="1.5"/>
+    <g text-anchor="middle">
+      <text class="label" x="122" y="191">proxy-agent</text>
+      <text class="detail" x="122" y="221">No readiness probe</text>
+      <text class="detail" x="122" y="245">No direct liveness</text>
+      <text class="label" x="348" y="191">addon-agent</text>
+      <text class="mono old" x="348" y="221">:8888/healthz</text>
+      <text class="detail" x="348" y="245">No readiness probe</text>
+    </g>
+    <text class="note" x="20" y="302">A healthy addon-agent could mask a stalled</text>
+    <text class="note" x="20" y="328">proxy-agent or a disconnected tunnel.</text>
+  </g>
+
+  <g transform="translate(510 100)">
+    <rect width="470" height="354" rx="16" fill="#edfaf6" stroke="#a4d6c6"/>
+    <text class="heading new" x="20" y="36">After</text>
+    <text class="note" x="450" y="35" text-anchor="end">Each process answers for itself</text>
+    <rect x="18" y="54" width="434" height="52" rx="9" fill="#223e5a"/>
+    <text x="235" y="87" text-anchor="middle" class="label" style="fill:#fff">Kubelet</text>
+    <path d="M122 106v45m226-45v45" stroke="#0b7b69" stroke-width="3"/>
+    <path d="M115 150h14l-7 12zm226 0h14l-7 12z" fill="#0b7b69"/>
+    <rect x="18" y="162" width="208" height="104" rx="10" fill="#fff" stroke="#55ad9a" stroke-width="1.5"/>
+    <rect x="244" y="162" width="208" height="104" rx="10" fill="#fff" stroke="#55ad9a" stroke-width="1.5"/>
+    <g text-anchor="middle">
+      <text class="label" x="122" y="191">proxy-agent</text>
+      <text class="mono new" x="122" y="221">:8093/healthz</text>
+      <text class="mono new" x="122" y="245">:8093/readyz</text>
+      <text class="label" x="348" y="191">addon-agent</text>
+      <text class="mono new" x="348" y="221">:8888/healthz</text>
+      <text class="mono new" x="348" y="245">:8888/readyz</text>
+    </g>
+    <text class="note" x="20" y="302">proxy-agent checks for a live tunnel.</text>
+    <text class="note" x="20" y="328">addon-agent checks PortForward when enabled.</text>
+  </g>
+
+  <text class="heading" x="28" y="501">What changed for the other containers?</text>
+  <rect x="20" y="523" width="960" height="240" rx="14" fill="#f5f8fc" stroke="#d2dfeb"/>
+  <path class="rule" d="M20 571H980M20 619H980M20 667H980M20 715H980M260 523V763M544 523V763"/>
+  <g class="label">
+    <text x="40" y="554">Container</text>
+    <text x="280" y="554" class="old">Readiness before</text>
+    <text x="564" y="554" class="new">Readiness after</text>
+    <text x="40" y="602">proxy-server</text>
+    <text x="40" y="650">user-server</text>
+    <text x="40" y="698">service-proxy</text>
+    <text x="40" y="746">manager, controllers</text>
+  </g>
+  <g class="note">
+    <text x="280" y="602">No kubelet probe</text>
+    <text x="280" y="650">Ready until drain</text>
+    <text x="280" y="698">Ready until drain</text>
+    <text x="280" y="746">No kubelet probe</text>
+    <text x="564" y="602">Responds after binding both gRPC ports</text>
+    <text x="564" y="650">Local HTTPS and mTLS to proxy-server</text>
+    <text x="564" y="698">Local HTTPS after authentication setup</text>
+    <text x="564" y="746">Initial cache sync, including standbys</text>
+  </g>
+</svg>
