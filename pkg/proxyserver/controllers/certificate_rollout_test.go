@@ -6,11 +6,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/stretchr/testify/assert"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -26,6 +29,7 @@ import (
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
+	"open-cluster-management.io/cluster-proxy/pkg/constant"
 	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
 )
 
@@ -61,12 +65,7 @@ func TestProxyServerRolloutAfterHostnameCertificateRotation(t *testing.T) {
 	} {
 		secret, err := native.CoreV1().Secrets(config.Spec.ProxyServer.Namespace).Get(context.Background(), name, metav1.GetOptions{})
 		requireNoError(t, err)
-		block, _ := pem.Decode(secret.Data[corev1.TLSCertKey])
-		if block == nil {
-			t.Fatal("serving certificate is not PEM encoded")
-		}
-		certificate, err := x509.ParseCertificate(block.Bytes)
-		requireNoError(t, err)
+		certificate := servingLeaf(t, secret)
 		requireNoError(t, certificate.VerifyHostname(address))
 	}
 
@@ -145,6 +144,219 @@ func TestProxyServerRolloutForServingCertificateChanges(t *testing.T) {
 			requireNoError(t, err)
 			assert.False(t, modified)
 		})
+	}
+}
+
+func TestMalformedEntrypointRecoversServingNamesFromLegacySecret(t *testing.T) {
+	config := newCertificateConfig("west")
+	config.Spec.ProxyServer.Entrypoint = &proxyv1alpha1.ManagedProxyConfigurationProxyServerEntrypoint{
+		Type: proxyv1alpha1.EntryPointTypeHostname, Hostname: &proxyv1alpha1.EntryPointHostname{Value: "proxy.example.test"},
+	}
+	r, native := newCertificateReconciler(t, config)
+	_, err := r.ensureRotation(t.Context(), config, "")
+	requireNoError(t, err)
+	_, err = r.deployProxyServer(config, nil)
+	requireNoError(t, err)
+	before := getCertificateRolloutDeployment(t, r, config)
+	requireNoError(t, native.Tracker().Add(before.DeepCopy()))
+
+	key := types.NamespacedName{Name: config.Name}
+	requireNoError(t, r.Get(t.Context(), key, config))
+	config.Spec.ProxyServer.Entrypoint.Hostname = nil
+	config.Generation++
+	requireNoError(t, r.Update(t.Context(), config))
+	secrets := native.CoreV1().Secrets(config.Spec.ProxyServer.Namespace)
+	legacy, err := secrets.Get(t.Context(), "proxy-server", metav1.GetOptions{})
+	requireNoError(t, err)
+	legacy.OwnerReferences = nil
+	_, err = secrets.Update(t.Context(), legacy, metav1.UpdateOptions{})
+	requireNoError(t, err)
+	requireNoError(t, secrets.Delete(t.Context(), "agent-server", metav1.DeleteOptions{}))
+	syncCertificateCache(t, r)
+	_, err = r.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+	assert.ErrorIs(t, err, reconcile.TerminalError(nil))
+	requireNoError(t, r.Get(t.Context(), key, config))
+	condition := meta.FindStatusCondition(config.Status.Conditions, proxyv1alpha1.ConditionTypeProxyServerDeployed)
+	if assert.NotNil(t, condition) {
+		assert.Equal(t, metav1.ConditionFalse, condition.Status)
+		assert.Contains(t, condition.Message, "entrypoint type Hostname requires hostname.value")
+	}
+	secret, err := secrets.Get(t.Context(), "agent-server", metav1.GetOptions{})
+	requireNoError(t, err)
+	assert.True(t, ownedByConfiguration(secret, config))
+	leaf := servingLeaf(t, secret)
+	requireNoError(t, leaf.VerifyHostname("proxy.example.test"))
+	requireNoError(t, leaf.VerifyHostname("127.0.0.1"))
+	after := getCertificateRolloutDeployment(t, r, config)
+	assert.NotEqual(t, before.Spec.Template.Annotations, after.Spec.Template.Annotations)
+	assert.Equal(t, before.Spec.Template.Spec, after.Spec.Template.Spec)
+}
+
+func renewDuringOutage(t *testing.T, r *ManagedProxyConfigurationReconciler, config *proxyv1alpha1.ManagedProxyConfiguration) ([]metav1.Condition, error) {
+	t.Helper()
+	secrets, err := r.ensureCertificateOwners(t.Context(), config)
+	requireNoError(t, err)
+	return r.renewServingCertificates(t.Context(), config, secrets)
+}
+
+func TestNamedConfigurationRecoversCertificatesOwnedByTheDefaultConfiguration(t *testing.T) {
+	original, config := newCertificateConfig(constant.AddonName), newCertificateConfig("proxy-b")
+	original.Spec.Authentication.Dump.Secrets = proxyv1alpha1.CertificateSigningSecrets{
+		SigningProxyServerSecretName: "other-proxy", SigningAgentServerSecretName: "other-agent", SigningProxyClientSecretName: "other-client",
+	}
+	r, native := newCertificateReconciler(t, original, config)
+	_, err := r.ensureRotation(t.Context(), config, "old.example.test")
+	requireNoError(t, err)
+	secrets := native.CoreV1().Secrets(config.Spec.ProxyServer.Namespace)
+	legacy, err := secrets.Get(t.Context(), "proxy-server", metav1.GetOptions{})
+	requireNoError(t, err)
+	legacy.OwnerReferences = []metav1.OwnerReference{newOwnerReference(original)}
+	_, err = secrets.Update(t.Context(), legacy, metav1.UpdateOptions{})
+	requireNoError(t, err)
+	requireNoError(t, secrets.Delete(t.Context(), "agent-server", metav1.DeleteOptions{}))
+	syncCertificateCache(t, r)
+
+	// Ownership can be repaired before there is a Deployment to verify the SANs against.
+	for range 2 {
+		_, err = renewDuringOutage(t, r, config)
+		requireNoError(t, err)
+		adopted, err := secrets.Get(t.Context(), "proxy-server", metav1.GetOptions{})
+		requireNoError(t, err)
+		assert.True(t, metav1.IsControlledBy(adopted, config))
+		assert.Equal(t, legacy.Data, adopted.Data)
+		_, err = secrets.Get(t.Context(), "agent-server", metav1.GetOptions{})
+		assert.True(t, apierrors.IsNotFound(err))
+	}
+	deployment := testProxyServerDeployment(t, config, r.imagePullPolicy)
+	_, err = native.AppsV1().Deployments(config.Spec.ProxyServer.Namespace).Create(t.Context(), deployment, metav1.CreateOptions{})
+	requireNoError(t, err)
+	_, err = renewDuringOutage(t, r, config)
+	requireNoError(t, err)
+	restored, err := secrets.Get(t.Context(), "agent-server", metav1.GetOptions{})
+	requireNoError(t, err)
+	assert.True(t, ownedByConfiguration(restored, config))
+	requireNoError(t, servingLeaf(t, restored).VerifyHostname("old.example.test"))
+}
+
+func TestUserServerRotationWithoutRecoverableEntrypointNames(t *testing.T) {
+	ctx := t.Context()
+	config := newCertificateConfig("east")
+	config.Spec.UserServer = &proxyv1alpha1.ManagedProxyConfigurationUserServer{}
+	r, native := newCertificateReconciler(t, config)
+	_, err := renewDuringOutage(t, r, config)
+	requireNoError(t, err)
+	config.Spec.UserServer.AdditionalSANs = []string{"users.example.test"}
+	requireNoError(t, r.Update(ctx, config))
+	_, err = renewDuringOutage(t, r, config)
+	requireNoError(t, err)
+	secrets := native.CoreV1().Secrets(config.Spec.ProxyServer.Namespace)
+	secret, err := secrets.Get(ctx, constant.UserServerSecretName, metav1.GetOptions{})
+	requireNoError(t, err)
+	leaf := servingLeaf(t, secret)
+	requireNoError(t, leaf.VerifyHostname("users.example.test"))
+	requireNoError(t, leaf.VerifyHostname(constant.UserServerServiceName))
+	_, err = secrets.Get(ctx, "proxy-server", metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err))
+}
+
+func TestEntrypointOutageDoesNotBypassServingSecretConflict(t *testing.T) {
+	ctx := t.Context()
+	config := newCertificateConfig("east")
+	config.Spec.UserServer = &proxyv1alpha1.ManagedProxyConfigurationUserServer{}
+	r, native := newCertificateReconciler(t, config)
+	_, err := r.ensureRotation(ctx, config, "old.example.test")
+	requireNoError(t, err)
+	requireNoError(t, native.Tracker().Add(testProxyServerDeployment(t, config, r.imagePullPolicy)))
+	config.Spec.Authentication.Dump.Secrets.SigningAgentServerSecretName = constant.UserServerSecretName
+	config.Generation++
+	requireNoError(t, r.Update(ctx, config))
+	native.ClearActions()
+	conditions, err := renewDuringOutage(t, r, config)
+	requireNoError(t, err)
+	for _, name := range []string{proxyv1alpha1.ConditionTypeAgentServerSecretSigned, proxyv1alpha1.ConditionTypeUserServerSecretSigned} {
+		condition := meta.FindStatusCondition(conditions, name)
+		if assert.NotNil(t, condition) {
+			assert.Equal(t, secretConflictReason, condition.Reason)
+		}
+	}
+	for _, action := range native.Actions() {
+		assert.Equal(t, "get", action.GetVerb())
+	}
+}
+
+func servingLeaf(t *testing.T, secret *corev1.Secret) *x509.Certificate {
+	t.Helper()
+	block, _ := pem.Decode(secret.Data[corev1.TLSCertKey])
+	if block == nil {
+		t.Fatal("serving certificate is not PEM encoded")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	requireNoError(t, err)
+	return leaf
+}
+
+func TestPendingLoadBalancerRenewsCertificatesAndReportsStatusUntilProvisioned(t *testing.T) {
+	r, config, native := newCertificateRolloutReconciler(t)
+	config.Spec.UserServer = &proxyv1alpha1.ManagedProxyConfigurationUserServer{}
+	requireNoError(t, r.Update(t.Context(), config))
+	_, err := r.ensureRotation(t.Context(), config, "old.example.test")
+	requireNoError(t, err)
+	syncCertificateCache(t, r)
+	config.Spec.UserServer.AdditionalSANs = []string{"users.example.test"}
+	requireNoError(t, r.Update(t.Context(), config))
+	services := native.CoreV1().Services(config.Spec.ProxyServer.Namespace)
+	lb, err := services.Get(t.Context(), config.Spec.ProxyServer.Entrypoint.LoadBalancerService.Name, metav1.GetOptions{})
+	requireNoError(t, err)
+	lb.Status.LoadBalancer.Ingress = nil
+	lb, err = services.UpdateStatus(t.Context(), lb, metav1.UpdateOptions{})
+	requireNoError(t, err)
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: config.Name}}
+	result, err := r.Reconcile(t.Context(), req)
+	requireNoError(t, err)
+	assert.Equal(t, 30*time.Second, result.RequeueAfter)
+	requireNoError(t, r.Get(t.Context(), req.NamespacedName, config))
+	condition := meta.FindStatusCondition(config.Status.Conditions, proxyv1alpha1.ConditionTypeProxyServerDeployed)
+	if assert.NotNil(t, condition) {
+		assert.Equal(t, metav1.ConditionFalse, condition.Status)
+		assert.Equal(t, "EntrypointUnavailable", condition.Reason)
+	}
+	verifyName := func(name, host string) {
+		t.Helper()
+		secret, err := native.CoreV1().Secrets(config.Spec.ProxyServer.Namespace).Get(t.Context(), name, metav1.GetOptions{})
+		requireNoError(t, err)
+		requireNoError(t, servingLeaf(t, secret).VerifyHostname(host))
+	}
+	verifyName(constant.UserServerSecretName, "users.example.test")
+	verifyName("agent-server", "old.example.test")
+
+	syncCertificateCache(t, r)
+	lb.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{Hostname: "new.example.test"}}
+	lb, err = services.UpdateStatus(t.Context(), lb, metav1.UpdateOptions{})
+	requireNoError(t, err)
+	lb.Spec.Ports[0].Port = 9091
+	lb, err = services.Update(t.Context(), lb, metav1.UpdateOptions{})
+	requireNoError(t, err)
+	result, err = r.Reconcile(t.Context(), req)
+	requireNoError(t, err)
+	assert.Equal(t, 30*time.Second, result.RequeueAfter)
+	requireNoError(t, r.Get(t.Context(), req.NamespacedName, config))
+	condition = meta.FindStatusCondition(config.Status.Conditions, proxyv1alpha1.ConditionTypeProxyServerDeployed)
+	if assert.NotNil(t, condition) {
+		assert.Contains(t, condition.Message, "8091")
+	}
+
+	syncCertificateCache(t, r)
+	lb.Spec.Ports[0].Port = 8091
+	_, err = services.Update(t.Context(), lb, metav1.UpdateOptions{})
+	requireNoError(t, err)
+	result, err = r.Reconcile(t.Context(), req)
+	requireNoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+	verifyName("agent-server", "new.example.test")
+	requireNoError(t, r.Get(t.Context(), req.NamespacedName, config))
+	condition = meta.FindStatusCondition(config.Status.Conditions, proxyv1alpha1.ConditionTypeProxyServerDeployed)
+	if assert.NotNil(t, condition) {
+		assert.NotEqual(t, "EntrypointUnavailable", condition.Reason)
 	}
 }
 
@@ -341,5 +553,5 @@ func (c *ManagedProxyConfigurationReconciler) ensureRotation(ctx context.Context
 	if err != nil {
 		return secrets.conflicts, err
 	}
-	return c.rotateCertificates(ctx, config, entrypoint, secrets)
+	return c.rotateCertificates(ctx, config, certificateTargets(config, entrypoint), secrets)
 }

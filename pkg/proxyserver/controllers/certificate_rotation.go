@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	corev1listers "k8s.io/client-go/listers/core/v1"
@@ -120,9 +121,77 @@ func (target certificateTarget) needsAddressForSANComparison(config *proxyv1alph
 		(names.SigningProxyServerSecretName == target.secretName || names.SigningAgentServerSecretName == target.secretName)
 }
 
-func (c *ManagedProxyConfigurationReconciler) rotateCertificates(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration, entrypoint string, secrets certificateSecrets) ([]metav1.Condition, error) {
+// An owner reference can have changed earlier in this reconcile. Recover
+// names only from a serving Secret mounted by this configuration's Deployment.
+func (c *ManagedProxyConfigurationReconciler) recoverServingSANs(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration, secrets certificateSecrets) ([]string, error) {
+	server := config.Spec.ProxyServer
+	deployment, err := c.DeploymentGetter.Deployments(server.Namespace).Get(ctx, config.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if deployment.DeletionTimestamp != nil || !ownedByConfiguration(deployment, config) {
+		return nil, nil
+	}
+	service := server.InClusterServiceName + "." + server.Namespace
+	names := config.Spec.Authentication.Dump.Secrets
+	for _, name := range []string{names.SigningAgentServerSecretName, names.SigningProxyServerSecretName} {
+		secret := secrets.writable[name]
+		if secret == nil || !slices.ContainsFunc(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool {
+			return v.Secret != nil && v.Secret.SecretName == name
+		}) {
+			continue
+		}
+		leaf := leafCertificate(secret)
+		if leaf == nil || leaf.IsCA || leaf.CheckSignatureFrom(c.CAPair.Config.Certs[0]) != nil ||
+			!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) ||
+			!slices.Contains(leaf.DNSNames, service) || !slices.Contains(leaf.DNSNames, service+".svc") {
+			continue
+		}
+		hosts := leaf.DNSNames
+		for _, ip := range leaf.IPAddresses {
+			hosts = append(hosts, ip.String())
+		}
+		return hosts, nil
+	}
+	return nil, nil
+}
+
+func (c *ManagedProxyConfigurationReconciler) renewServingCertificates(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration, secrets certificateSecrets) ([]metav1.Condition, error) {
+	names, err := c.recoverServingSANs(ctx, config, secrets)
+	if err != nil {
+		return secrets.conflicts, err
+	}
+	targets := certificateTargets(config, "")
+	for i := range targets {
+		if targets[i].conditionType != proxyv1alpha1.ConditionTypeUserServerSecretSigned {
+			targets[i].hostNames = names
+		}
+	}
+	renewable := make([]certificateTarget, 0, len(targets))
+	for _, target := range targets {
+		if _, ok := secrets.writable[target.secretName]; !ok || len(target.hostNames) == 0 {
+			continue
+		}
+		// Historical names can reveal a conflict, but cannot authorize adoption
+		// of a shared Secret before the new LoadBalancer address is known.
+		if len(names) > 0 {
+			if conflict := target.conflictWithTargets(targets); conflict != "" {
+				secrets.conflicts = append(secrets.conflicts, target.conflict(config.Spec.ProxyServer.Namespace, conflict))
+				continue
+			}
+		}
+		if !target.needsAddressForSANComparison(config) {
+			renewable = append(renewable, target)
+		}
+	}
+	return c.rotateCertificates(ctx, config, renewable, secrets)
+}
+
+func (c *ManagedProxyConfigurationReconciler) rotateCertificates(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration, targets []certificateTarget, secrets certificateSecrets) ([]metav1.Condition, error) {
 	namespace := config.Spec.ProxyServer.Namespace
-	targets := certificateTargets(config, entrypoint)
 	conditions := secrets.conflicts
 	rotated := make(map[string]metav1.Condition)
 	for _, target := range targets {

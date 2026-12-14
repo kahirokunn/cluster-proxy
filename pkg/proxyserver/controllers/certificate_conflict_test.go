@@ -254,6 +254,15 @@ func TestServingSecretCanBeSharedWithEquivalentSANs(t *testing.T) {
 	shared.OwnerReferences = []metav1.OwnerReference{*r.configuredCertificateOwner}
 	shared, err = secrets.Update(ctx, shared, metav1.UpdateOptions{})
 	requireNoError(t, err)
+	// The previous SANs still match, but the new address is not known.
+	// Do not adopt the shared Secret based on the previous address.
+	requireNoError(t, native.Tracker().Add(testProxyServerDeployment(t, cfg, r.imagePullPolicy)))
+	_, err = renewDuringOutage(t, r, cfg)
+	requireNoError(t, err)
+	pending, err := secrets.Get(ctx, shared.Name, metav1.GetOptions{})
+	requireNoError(t, err)
+	assert.Equal(t, shared, pending)
+
 	conditions, err = r.ensureRotation(ctx, cfg, "other.example.com")
 	requireNoError(t, err)
 	for _, name := range []string{proxyv1alpha1.ConditionTypeProxyServerSecretSigned, proxyv1alpha1.ConditionTypeUserServerSecretSigned} {

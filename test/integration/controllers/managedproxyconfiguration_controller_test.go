@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/client-go/util/cert"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
@@ -117,7 +118,7 @@ var _ = Describe("ManagedProxyConfigurationReconciler Test", func() {
 			Expect(replacement.Spec.Template.Spec.Containers[0].Image).To(Equal(config.Spec.ProxyServer.Image))
 		})
 
-		It("reports a deployment failure and the newly signed certificate after the address becomes available", func() {
+		It("signs the user certificate while waiting for an address and updates serving SANs even if deployment fails", func() {
 			config = waitForDeployment(metav1.ConditionTrue, "SuccessfullyDeployed")
 			config.Spec.UserServer = &proxyv1alpha1.ManagedProxyConfigurationUserServer{}
 			config.Spec.ProxyServer.Entrypoint = &proxyv1alpha1.ManagedProxyConfigurationProxyServerEntrypoint{
@@ -128,7 +129,7 @@ var _ = Describe("ManagedProxyConfigurationReconciler Test", func() {
 			config.Spec.ProxyServer.Replicas = -1
 			Expect(ctrlClient.Update(ctx, config)).To(Succeed())
 			config = waitForDeployment(metav1.ConditionFalse, "EntrypointUnavailable")
-			Expect(meta.IsStatusConditionFalse(config.Status.Conditions, proxyv1alpha1.ConditionTypeUserServerSecretSigned)).To(BeTrue())
+			Expect(meta.IsStatusConditionTrue(config.Status.Conditions, proxyv1alpha1.ConditionTypeUserServerSecretSigned)).To(BeTrue())
 
 			services := kubeClient.CoreV1().Services(proxyServerNamespace)
 			svc, err := services.Get(ctx, "proxy-lb", metav1.GetOptions{})
@@ -138,6 +139,15 @@ var _ = Describe("ManagedProxyConfigurationReconciler Test", func() {
 			Expect(err).NotTo(HaveOccurred())
 			config = waitForDeployment(metav1.ConditionFalse, "DeploymentFailed")
 			Expect(meta.IsStatusConditionTrue(config.Status.Conditions, proxyv1alpha1.ConditionTypeUserServerSecretSigned)).To(BeTrue())
+
+			secrets := config.Spec.Authentication.Dump.Secrets
+			for _, name := range []string{secrets.SigningProxyServerSecretName, secrets.SigningAgentServerSecretName} {
+				secret, err := kubeClient.CoreV1().Secrets(proxyServerNamespace).Get(ctx, name, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				chain, err := cert.ParseCertsPEM(secret.Data[corev1.TLSCertKey])
+				Expect(err).NotTo(HaveOccurred())
+				Expect(chain[0].VerifyHostname("proxy.example.com")).To(Succeed())
+			}
 
 			config.Spec.ProxyServer.Replicas = 1
 			Expect(ctrlClient.Update(ctx, config)).To(Succeed())
