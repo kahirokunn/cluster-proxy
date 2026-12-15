@@ -388,6 +388,9 @@ func renderedResourceHash(resource client.Object) (string, error) {
 }
 
 func (c *ManagedProxyConfigurationReconciler) ensureEntrypoint(config *proxyv1alpha1.ManagedProxyConfiguration) (string, error) {
+	if config.Spec.ProxyServer.Entrypoint == nil {
+		return "", nil
+	}
 	if config.Spec.ProxyServer.Entrypoint.Type == proxyv1alpha1.EntryPointTypeLoadBalancerService {
 		proxyService := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
