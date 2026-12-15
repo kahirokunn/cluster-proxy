@@ -299,8 +299,9 @@ func TestReconcileOwnershipWhileWaitingForLoadBalancer(t *testing.T) {
 	key := client.ObjectKeyFromObject(cfg)
 	run := func() {
 		t.Helper()
-		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-		assert.ErrorContains(t, err, "external address not yet provisioned")
+		result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		requireNoError(t, err)
+		assert.Equal(t, loadBalancerRetryInterval, result.RequeueAfter)
 		requireNoError(t, r.Get(ctx, key, cfg))
 	}
 	run()

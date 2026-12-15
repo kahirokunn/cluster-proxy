@@ -204,55 +204,51 @@ func GetClusterProxyValueFunc(
 			return nil, err
 		}
 
+		// Without an explicit entrypoint the agent connects to the in-cluster Service.
 		entrypoint := proxyConfig.Spec.ProxyServer.Entrypoint
+		if err := util.ValidateProxyServerEntrypoint(entrypoint); err != nil {
+			return nil, err
+		}
 		if entrypoint == nil {
 			entrypoint = &proxyv1alpha1.ManagedProxyConfigurationProxyServerEntrypoint{}
 		}
-
-		// this is how we set the right ingress endpoint for proxy servers to
-		// receive handshakes from proxy agents:
-		// 1. upon "Hostname" type, use the prescribed hostname directly
-		// 2. upon "LoadBalancerService" type, use the first ingress IP or hostname
-		// 3. otherwise defaulted to the in-cluster service endpoint
 		serviceEntryPoint := proxyConfig.Spec.ProxyServer.InClusterServiceName + "." + proxyConfig.Spec.ProxyServer.Namespace
-		// find the referenced proxy load-balancer prescribed in the proxy config if there's any
-		var proxyServerLoadBalancerAddress string
-		if entrypoint.Type == proxyv1alpha1.EntryPointTypeLoadBalancerService {
-			entrySvc, err := nativeClient.CoreV1().
-				Services(proxyConfig.Spec.ProxyServer.Namespace).
-				Get(context.TODO(),
-					entrypoint.LoadBalancerService.Name,
-					metav1.GetOptions{})
+		serviceEntryPointPort := entrypoint.Port
+		if serviceEntryPointPort == 0 {
+			serviceEntryPointPort = 8091
+		}
+		portForward := entrypoint.Type == proxyv1alpha1.EntryPointTypePortForward
+		switch entrypoint.Type {
+		case proxyv1alpha1.EntryPointTypeHostname:
+			serviceEntryPoint = entrypoint.Hostname.Value
+		case proxyv1alpha1.EntryPointTypeLoadBalancerService:
+			loadBalancer, err := nativeClient.CoreV1().Services(proxyConfig.Spec.ProxyServer.Namespace).
+				Get(context.TODO(), entrypoint.LoadBalancerService.Name, metav1.GetOptions{})
 			if err != nil {
-				return nil, errors.Wrapf(err, "failed getting proxy loadbalancer")
+				return nil, errors.Wrap(err, "failed getting proxy loadbalancer")
 			}
-			proxyServerLoadBalancerAddress = util.LoadBalancerIngressAddress(entrySvc)
-			if len(proxyServerLoadBalancerAddress) == 0 {
+			serviceEntryPoint = util.LoadBalancerIngressAddress(loadBalancer)
+			if serviceEntryPoint == "" {
 				return nil, fmt.Errorf("the load-balancer service for proxy-server ingress is not yet provisioned")
 			}
+			// Preserve the current ManifestWork until the Service can route
+			// new tunnels to the configured proxy-server listener.
+			if _, err := util.ProxyServerAgentPort(&proxyConfig.Spec.ProxyServer, loadBalancer); err != nil {
+				return nil, err
+			}
+		case proxyv1alpha1.EntryPointTypePortForward:
+			serviceEntryPoint = "127.0.0.1"
 		}
 		addonAgentArgs := []string{
 			"--hub-kubeconfig=/etc/kubeconfig/kubeconfig",
 			"--cluster-name=" + cluster.Name,
 			"--proxy-server-namespace=" + proxyConfig.Spec.ProxyServer.Namespace,
 		}
+		if portForward {
+			addonAgentArgs = append(addonAgentArgs, "--enable-port-forward-proxy=true")
+		}
 		annotations := make(map[string]string)
-		switch entrypoint.Type {
-		case proxyv1alpha1.EntryPointTypeHostname:
-			serviceEntryPoint = entrypoint.Hostname.Value
-		case proxyv1alpha1.EntryPointTypeLoadBalancerService:
-			serviceEntryPoint = proxyServerLoadBalancerAddress
-		case proxyv1alpha1.EntryPointTypePortForward:
-			serviceEntryPoint = "127.0.0.1"
-			addonAgentArgs = append(addonAgentArgs,
-				"--enable-port-forward-proxy=true")
-		}
 		annotations[common.AnnotationKeyConfigurationGeneration] = strconv.Itoa(int(proxyConfig.Generation))
-
-		serviceEntryPointPort := entrypoint.Port
-		if serviceEntryPointPort == 0 {
-			serviceEntryPointPort = 8091
-		}
 
 		registry, image, tag, err := config.GetParsedAgentImage(proxyConfig.Spec.ProxyAgent.Image)
 		if err != nil {

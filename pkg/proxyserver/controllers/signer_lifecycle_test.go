@@ -92,8 +92,9 @@ func TestReconcileProtectsHubServiceAccountOnUpgrade(t *testing.T) {
 	}, metav1.CreateOptions{})
 	requireNoError(t, err)
 	// Even a pending LoadBalancer must not prevent repairing the manager's account.
-	_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cfg)})
-	assert.ErrorContains(t, err, "external address not yet provisioned")
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cfg)})
+	requireNoError(t, err)
+	assert.Equal(t, loadBalancerRetryInterval, result.RequeueAfter)
 	updated, err := accounts.Get(ctx, account.Name, metav1.GetOptions{})
 	requireNoError(t, err)
 	assert.Equal(t, []metav1.OwnerReference{unrelated}, updated.OwnerReferences)
