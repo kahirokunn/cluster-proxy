@@ -342,6 +342,12 @@ func TestNewAgentAddon(t *testing.T) {
 		return addOn
 	}
 
+	newProxyConfigWithPort := func(entrypointType proxyv1alpha1.EntryPointType, port int32) *proxyv1alpha1.ManagedProxyConfiguration {
+		config := newManagedProxyConfig(managedProxyConfigName, entrypointType)
+		config.Spec.ProxyServer.Entrypoint.Port = port
+		return config
+	}
+
 	cases := []struct {
 		name                    string
 		cluster                 *clusterv1.ManagedCluster
@@ -413,16 +419,14 @@ func TestNewAgentAddon(t *testing.T) {
 				addOn.Status.ConfigReferences = []addonv1beta1.ConfigReference{newManagedProxyConfigReference(managedProxyConfigName)}
 				return addOn
 			}(),
-			managedProxyConfig:      newManagedProxyConfig(managedProxyConfigName, proxyv1alpha1.EntryPointTypeLoadBalancerService),
+			managedProxyConfig:      newProxyConfigWithPort(proxyv1alpha1.EntryPointTypeLoadBalancerService, 9091),
 			addOndDeploymentConfigs: []runtime.Object{},
 			kubeObjs:                []runtime.Object{newLoadBalancerService("1.2.3.4")},
 			enableKubeApiProxy:      true,
 			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
 				assert.Len(t, manifests, len(expectedManifestNames))
 				assert.ElementsMatch(t, expectedManifestNames, manifestNames(manifests))
-				agentDeploy := getAgentDeployment(manifests)
-				assert.NotNil(t, agentDeploy)
-				assert.Equal(t, getProxyServerHost(agentDeploy), "1.2.3.4")
+				assertProxyServerEndpoint(t, manifests, "1.2.3.4", "9091")
 			},
 		},
 		{
@@ -444,9 +448,7 @@ func TestNewAgentAddon(t *testing.T) {
 			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
 				assert.Len(t, manifests, len(expectedManifestNames))
 				assert.ElementsMatch(t, expectedManifestNames, manifestNames(manifests))
-				agentDeploy := getAgentDeployment(manifests)
-				assert.NotNil(t, agentDeploy)
-				assert.Equal(t, getProxyServerHost(agentDeploy), "lb.example.com")
+				assertProxyServerEndpoint(t, manifests, "lb.example.com", "8091")
 			},
 		},
 		{
@@ -472,16 +474,14 @@ func TestNewAgentAddon(t *testing.T) {
 				addOn.Status.ConfigReferences = []addonv1beta1.ConfigReference{newManagedProxyConfigReference(managedProxyConfigName)}
 				return addOn
 			}(),
-			managedProxyConfig:      newManagedProxyConfig(managedProxyConfigName, proxyv1alpha1.EntryPointTypeHostname),
+			managedProxyConfig:      newProxyConfigWithPort(proxyv1alpha1.EntryPointTypeHostname, 9091),
 			addOndDeploymentConfigs: []runtime.Object{},
 			kubeObjs:                []runtime.Object{},
 			enableKubeApiProxy:      true,
 			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
 				assert.Len(t, manifests, len(expectedManifestNames))
 				assert.ElementsMatch(t, expectedManifestNames, manifestNames(manifests))
-				agentDeploy := getAgentDeployment(manifests)
-				assert.NotNil(t, agentDeploy)
-				assert.Equal(t, getProxyServerHost(agentDeploy), "hostname")
+				assertProxyServerEndpoint(t, manifests, "hostname", "9091")
 			},
 		},
 		{
@@ -519,9 +519,45 @@ func TestNewAgentAddon(t *testing.T) {
 			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
 				assert.Len(t, manifests, len(expectedManifestNames))
 				assert.ElementsMatch(t, expectedManifestNames, manifestNames(manifests))
-				agentDeploy := getAgentDeployment(manifests)
-				assert.NotNil(t, agentDeploy)
-				assert.Equal(t, getProxyServerHost(agentDeploy), "127.0.0.1")
+				assertProxyServerEndpoint(t, manifests, "127.0.0.1", "8091")
+			},
+		},
+		{
+			name:                    "PortForward accepts an explicit local listener port",
+			cluster:                 newCluster(clusterName, true),
+			addon:                   newAddonWithDeploymentConfig(),
+			managedProxyConfig:      newProxyConfigWithPort(proxyv1alpha1.EntryPointTypePortForward, 8091),
+			addOndDeploymentConfigs: []runtime.Object{newAddOnDeploymentConfig(addOndDeployConfigName, clusterName)},
+			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
+				assertProxyServerEndpoint(t, manifests, "127.0.0.1", "8091")
+			},
+		},
+		{
+			name:                    "PortForward rejects an entrypoint port that differs from the local listener",
+			cluster:                 newCluster(clusterName, true),
+			addon:                   newAddonWithDeploymentConfig(),
+			managedProxyConfig:      newProxyConfigWithPort(proxyv1alpha1.EntryPointTypePortForward, 9091),
+			addOndDeploymentConfigs: []runtime.Object{newAddOnDeploymentConfig(addOndDeployConfigName, clusterName)},
+			expectedErrorMsg:        "PortForward requires port 8091, got 9091",
+		},
+		{
+			name:               "PortForward rejects a cluster override that changes the port away from 8091",
+			cluster:            newCluster(clusterName, true),
+			addon:              newAddonWithDeploymentConfig(),
+			managedProxyConfig: newProxyConfigWithPort(proxyv1alpha1.EntryPointTypePortForward, 8091),
+			addOndDeploymentConfigs: []runtime.Object{newAddOnDeploymentConfigWithVariables(addOndDeployConfigName, clusterName,
+				addonv1beta1.CustomizedVariable{Name: "serviceEntryPointPort", Value: "9091"})},
+			expectedErrorMsg: "PortForward requires port 8091, got 9091",
+		},
+		{
+			name:               "PortForward accepts a cluster override that restores port 8091",
+			cluster:            newCluster(clusterName, true),
+			addon:              newAddonWithDeploymentConfig(),
+			managedProxyConfig: newProxyConfigWithPort(proxyv1alpha1.EntryPointTypePortForward, 9091),
+			addOndDeploymentConfigs: []runtime.Object{newAddOnDeploymentConfigWithVariables(addOndDeployConfigName, clusterName,
+				addonv1beta1.CustomizedVariable{Name: "serviceEntryPointPort", Value: "8091"})},
+			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
+				assertProxyServerEndpoint(t, manifests, "127.0.0.1", "8091")
 			},
 		},
 		{
@@ -1831,17 +1867,6 @@ func assertProxyServerEndpoint(t *testing.T, manifests []runtime.Object, host, p
 		assert.Contains(t, agent.Args, "--proxy-server-host="+host)
 		assert.Contains(t, agent.Args, "--proxy-server-port="+port)
 	}
-}
-
-func getProxyServerHost(deploy *appsv1.Deployment) string {
-	args := deploy.Spec.Template.Spec.Containers[0].Args
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "--proxy-server-host") {
-			i := strings.Index(arg, "=") + 1
-			return arg[i:]
-		}
-	}
-	return ""
 }
 
 func getCASecret(manifests []runtime.Object) *corev1.Secret {
