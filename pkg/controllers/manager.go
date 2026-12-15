@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/informers"
@@ -14,12 +16,16 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/textlogger"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
+	"open-cluster-management.io/cluster-proxy/pkg/constant"
+	"open-cluster-management.io/cluster-proxy/pkg/utils"
 
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -74,15 +80,31 @@ func runControllerManager(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create Kubernetes client: %w", err)
 	}
-	secertClient := nativeClient.CoreV1()
-	informerFactory := informers.NewSharedInformerFactory(nativeClient, 10*time.Minute)
-	secertLister := informerFactory.Core().V1().Secrets().Lister()
+	// Watch only the serving certificate, so the cache this controller reconciles
+	// against stays small and its sync is quick.
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(nativeClient, 10*time.Minute,
+		informers.WithNamespace(certificatesNamespace),
+		informers.WithTweakListOptions(func(options *metav1.ListOptions) {
+			options.FieldSelector = fields.OneTermEqualSelector("metadata.name", constant.ServerCertSecretName).String()
+		}))
+	servingSecrets := informerFactory.Core().V1().Secrets()
+	// Instantiate the shared informer before starting the factory; one created
+	// afterwards is never started and its cache never syncs.
+	servingInformer := servingSecrets.Informer()
 
 	go informerFactory.Start(ctx.Done())
 
 	// New controller manager
 	mgr, err := manager.New(kubeConfig, manager.Options{
 		Scheme: scheme,
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Secret{}: {
+					Namespaces: map[string]cache.Config{signerSecretNamespace: {}},
+					Field:      fields.OneTermEqualSelector("metadata.name", signerSecretName),
+				},
+			},
+		},
 		Metrics: metricsserver.Options{
 			BindAddress: metricsAddr,
 		},
@@ -98,24 +120,33 @@ func runControllerManager(ctx context.Context) error {
 		return fmt.Errorf("set up controller manager: %w", err)
 	}
 
-	// loading ManagedProxyConfiguration for owner reference
+	// The certificate owner is read per reconcile, so that a configuration deleted
+	// and created again under the same name is followed.
 	proxyClient, err := proxyclient.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		return fmt.Errorf("set up proxy client: %w", err)
 	}
-	proxyConfig, err := proxyClient.ProxyV1alpha1().ManagedProxyConfigurations().Get(
-		ctx, "cluster-proxy", metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("get ManagedProxyConfiguration %q: %w", "cluster-proxy", err)
-	}
-	ownerRef := selfsigned.NewOwnerReferenceFromConfig(proxyConfig)
-
 	// Register CertController
 	err = registerCertController(certificatesNamespace, signerSecretName, signerSecretNamespace,
-		secertLister, secertClient, ownerRef, mgr)
+		servingSecrets, nativeClient.CoreV1(), proxyClient.ProxyV1alpha1().ManagedProxyConfigurations(), mgr)
 	if err != nil {
 		klog.Error(err, "unable to set up cert-controller")
 		return fmt.Errorf("set up cert controller: %w", err)
+	}
+
+	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
+		return fmt.Errorf("register liveness check: %w", err)
+	}
+	readiness := &utils.ControllerReadiness{
+		Cache:         mgr.GetCache(),
+		Watched:       []client.Object{&corev1.Secret{}},
+		SecretsSynced: servingInformer.HasSynced,
+	}
+	if err := mgr.Add(readiness); err != nil {
+		return fmt.Errorf("register Secret cache sync: %w", err)
+	}
+	if err := mgr.AddReadyzCheck("caches", readiness.Check(ctx)); err != nil {
+		return fmt.Errorf("register readiness check: %w", err)
 	}
 
 	if err := mgr.Start(ctx); err != nil {

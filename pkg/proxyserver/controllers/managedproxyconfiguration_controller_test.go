@@ -19,14 +19,14 @@ import (
 
 func TestRenderedResourceHashChangesWithRenderedContent(t *testing.T) {
 	config := newTestConfig(3)
-	baseline, err := renderedResourceHash(newProxyServerDeployment(config, "IfNotPresent", nil))
+	baseline, err := renderedResourceHash(testProxyServerDeployment(t, config, "IfNotPresent"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	changed := config.DeepCopy()
 	changed.Spec.ProxyServer.Image = "example.invalid/cluster-proxy:new"
-	updated, err := renderedResourceHash(newProxyServerDeployment(changed, "IfNotPresent", nil))
+	updated, err := renderedResourceHash(testProxyServerDeployment(t, changed, "IfNotPresent"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestRenderedResourceHashChangesWithRoleRules(t *testing.T) {
 }
 
 func TestRenderedResourceHashIgnoresMetadata(t *testing.T) {
-	deploy := newProxyServerDeployment(newTestConfig(3), "IfNotPresent", nil)
+	deploy := testProxyServerDeployment(t, newTestConfig(3), "IfNotPresent")
 	baseline, err := renderedResourceHash(deploy)
 	if err != nil {
 		t.Fatal(err)
@@ -75,10 +75,12 @@ func TestRenderedResourceHashIgnoresMetadata(t *testing.T) {
 func TestEnsureUpdatesRenderedDeploymentWithoutGenerationChange(t *testing.T) {
 	config := newTestConfig(3)
 	config.Name = "cluster-proxy"
+	config.UID = "test-proxy"
+	config.Generation = 1
 	config.Spec.ProxyServer.Namespace = "proxy-system"
 	config.Spec.ProxyServer.Image = "example.invalid/cluster-proxy:old"
 
-	existing := newProxyServerDeployment(config, "IfNotPresent", nil)
+	existing := testProxyServerDeployment(t, config, "IfNotPresent")
 	existingHash, err := renderedResourceHash(existing)
 	if err != nil {
 		t.Fatal(err)
@@ -95,14 +97,14 @@ func TestEnsureUpdatesRenderedDeploymentWithoutGenerationChange(t *testing.T) {
 
 	changed := config.DeepCopy()
 	changed.Spec.ProxyServer.Image = "example.invalid/cluster-proxy:new"
-	desired := newProxyServerDeployment(changed, "IfNotPresent", nil)
+	desired := testProxyServerDeployment(t, changed, "IfNotPresent")
 	desiredHash, err := renderedResourceHash(desired)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	created, updated, err := reconciler.ensure(
-		1,
+		changed,
 		appsv1.SchemeGroupVersion.WithKind("Deployment"),
 		desired,
 	)
@@ -123,6 +125,8 @@ func TestEnsureUpdatesRenderedDeploymentWithoutGenerationChange(t *testing.T) {
 func TestEnsureUpdatesRenderedServiceWithoutGenerationChange(t *testing.T) {
 	config := newTestConfig(3)
 	config.Name = "cluster-proxy"
+	config.UID = "test-proxy"
+	config.Generation = 1
 	config.Spec.ProxyServer.Namespace = "proxy-system"
 	config.Spec.ProxyServer.InClusterServiceName = "proxy-entrypoint"
 
@@ -156,7 +160,7 @@ func TestEnsureUpdatesRenderedServiceWithoutGenerationChange(t *testing.T) {
 	}
 
 	created, updated, err := reconciler.ensure(
-		1,
+		config,
 		corev1.SchemeGroupVersion.WithKind("Service"),
 		desired,
 	)
@@ -182,6 +186,13 @@ func TestEnsureUpdatesRenderedServiceWithoutGenerationChange(t *testing.T) {
 	assert.Empty(t, desired.Spec.ClusterIPs)
 	assert.Empty(t, desired.Spec.IPFamilies)
 	assert.Nil(t, desired.Spec.IPFamilyPolicy)
+}
+
+func TestOmittedEntrypointNeedsNoLoadBalancer(t *testing.T) {
+	r := &ManagedProxyConfigurationReconciler{}
+	address, _, err := r.ensureEntrypoint(newTestConfig(1))
+	requireNoError(t, err)
+	assert.Empty(t, address)
 }
 
 func TestEnsureEntrypointLoadBalancerAddress(t *testing.T) {
@@ -235,7 +246,7 @@ func TestEnsureEntrypointLoadBalancerAddress(t *testing.T) {
 				ServiceGetter: kubefake.NewClientset(lbSvc).CoreV1(),
 			}
 
-			entrypoint, err := reconciler.ensureEntrypoint(config)
+			entrypoint, _, err := reconciler.ensureEntrypoint(config)
 			if len(tc.expectedErr) > 0 {
 				assert.EqualError(t, err, tc.expectedErr)
 				return

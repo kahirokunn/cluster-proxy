@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="826" viewBox="0 0 1000 826" role="img" aria-labelledby="title desc">
+  <title id="title">Cluster Proxy connections and readiness endpoints</title>
+  <desc id="desc">The hub user-server connects to proxy-server on port 8090. A managed cluster agent opens its reverse tunnel on port 8091 and dials its local service-proxy on 7443. Every container has an independent readiness endpoint. A proxy-server can accept the first agent without an existing tunnel.</desc>
+  <style>
+    text {font-family: Arial, Helvetica, sans-serif; fill: #122d48}
+    .title {font-size: 28px; font-weight: bold}
+    .cluster {font-size: 23px; font-weight: bold}
+    .pod {font-size: 15px; font-weight: bold; letter-spacing: 1.2px; fill: #4c6279}
+    .name {font-size: 21px; font-weight: bold}
+    .note {font-size: 18px; fill: #445d73}
+    .probe {font-family: Consolas, "Liberation Mono", monospace; font-size: 17px; fill: #1551a4; text-anchor: end}
+    .link {font-size: 17px; font-weight: bold; fill: #09665b; text-anchor: middle}
+    .card {fill: #fff; stroke: #b4c9de; stroke-width: 1.5}
+    .dial {fill: none; stroke: #0b7b69; stroke-width: 3}
+  </style>
+  <rect width="1000" height="826" rx="18" fill="#fff"/>
+  <text class="title" x="30" y="43">Cluster Proxy readiness</text>
+  <path class="dial" d="M615 35h42"/>
+  <path fill="#0b7b69" d="M655 28l12 7-12 7z"/>
+  <text class="note" x="678" y="41">Connection initiated by the caller</text>
+
+  <rect x="18" y="68" width="964" height="378" rx="18" fill="#eff5ff" stroke="#c2d6fa"/>
+  <text class="cluster" x="44" y="105">Hub cluster</text>
+  <text class="note" x="952" y="104" text-anchor="end">Service proxy enabled</text>
+
+  <g transform="translate(44 126)">
+    <rect class="card" width="398" height="180" rx="12"/>
+    <text class="pod" x="20" y="27">USER POD</text>
+    <text class="name" x="20" y="59">user-server</text>
+    <text class="probe" x="378" y="59">:8000/readyz</text>
+    <text class="note" x="20" y="86">Local HTTPS on 9092 and upstream gRPC</text>
+    <path d="M20 103h358" stroke="#d9e3ee"/>
+    <text class="name" x="20" y="133">controllers</text>
+    <text class="probe" x="378" y="133">:8081/readyz</text>
+    <text class="note" x="20" y="160">Initial cache sync</text>
+  </g>
+  <g transform="translate(44 320)">
+    <rect class="card" width="398" height="105" rx="12"/>
+    <text class="pod" x="20" y="26">MANAGER POD</text>
+    <text class="name" x="20" y="57">manager</text>
+    <text class="probe" x="378" y="57">:58081/readyz</text>
+    <text class="note" x="20" y="85">Initial cache sync, including standbys</text>
+  </g>
+  <g transform="translate(603 126)">
+    <rect class="card" width="353" height="145" rx="12"/>
+    <text class="pod" x="20" y="27">SERVER POD</text>
+    <text class="name" x="20" y="59">proxy-server</text>
+    <text class="probe" x="333" y="59">:8092/healthz</text>
+    <text class="note" x="20" y="93">Accepts the first agent even when</text>
+    <text class="note" x="20" y="118">there are no active tunnels.</text>
+  </g>
+
+  <path class="dial" d="M442 185H589"/>
+  <path fill="#0b7b69" d="M588 178l14 7-14 7z"/>
+  <text class="link" x="522" y="171">gRPC · mTLS</text>
+  <text class="link" x="522" y="210">8090</text>
+
+  <rect x="18" y="464" width="964" height="284" rx="18" fill="#edfaf6" stroke="#addacc"/>
+  <text class="cluster" x="44" y="503">Managed cluster</text>
+  <rect class="card" x="44" y="523" width="912" height="202" rx="12"/>
+  <text class="pod" x="64" y="552">AGENT POD</text>
+  <text class="name" x="64" y="587">service-proxy</text>
+  <text class="probe" x="420" y="587">:8000/readyz</text>
+  <text class="note" x="64" y="615">Authentication setup and local HTTPS</text>
+  <path d="M64 637H420" stroke="#d9e3ee"/>
+  <text class="note" x="64" y="669">Forwards authorized requests to the</text>
+  <text class="note" x="64" y="694">target Service or Kubernetes API.</text>
+  <text class="name" x="602" y="587">proxy-agent</text>
+  <text class="probe" x="936" y="587">:8093/readyz</text>
+  <text class="note" x="602" y="615">At least one healthy tunnel</text>
+  <path d="M602 637H936" stroke="#d9e3ee"/>
+  <text class="name" x="602" y="666">addon-agent</text>
+  <text class="probe" x="936" y="666">:8888/readyz</text>
+  <text class="note" x="602" y="694">Local setup and PortForward listener</text>
+
+  <path class="dial" d="M595 582H452"/>
+  <path fill="#0b7b69" d="M453 575l-14 7 14 7z"/>
+  <text class="link" x="517" y="568">HTTPS</text>
+  <text class="link" x="517" y="607">7443</text>
+  <path class="dial" d="M781 558V284"/>
+  <path fill="#0b7b69" d="M774 285l7-14 7 14z"/>
+  <rect x="606" y="323" width="350" height="81" rx="12" fill="#fff" stroke="#86beae"/>
+  <text class="link" x="781" y="355">Reverse tunnel · mTLS · 8091</text>
+  <text class="note" x="781" y="383" text-anchor="middle">Direct or via local PortForward</text>
+
+  <text class="note" x="44" y="780">Blue labels show the default kubelet readiness endpoints for each container.</text>
+  <text class="note" x="44" y="806">Startup and liveness use /healthz on the same ports. Only readiness depends on connectivity.</text>
+</svg>

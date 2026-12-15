@@ -1,5 +1,17 @@
+{{- $portForward := has "--enable-port-forward-proxy=true" .Values.addonAgentArgs }}
+{{- if and $portForward (ne (toString .Values.serviceEntryPointPort) "8091") }}
+  {{- fail (printf "PortForward requires port 8091, got %v (check entrypoint.port and serviceEntryPointPort)" .Values.serviceEntryPointPort) }}
+{{- end }}
 {{- $clusterProxyImage := include "cluster-proxy-common.clusterProxyImage" . }}
 {{- $proxyAgentImage := include "cluster-proxy-common.proxyAgentImageOrDefault" . }}
+{{- $healthPort := .Values.proxyAgentHealthPort | default 8093 | int }}
+{{- if .Values.enableServiceProxy }}
+  {{- range $port := list $healthPort (.Values.proxyAgentAdminPort | default 8094 | int) }}
+    {{- if or (eq $port 8000) (eq $port 7443) }}
+      {{- fail (printf "proxy-agent port %d conflicts with service-proxy" $port) }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -67,9 +79,25 @@ spec:
             - --ca-cert=/etc/ca/ca.crt
             - --agent-cert=/etc/tls/tls.crt
             - --agent-key=/etc/tls/tls.key
+            - --enable-tls-certificate-reload=true
             {{- range .Values.additionalProxyAgentArgs }}
-            - {{ . }}
+            - {{ . | quote }}
             {{- end }}
+          startupProbe:
+            {{- include "cluster-proxy-agent.healthProbe" (dict "path" "/healthz" "port" $healthPort "loopback" .Values.proxyAgentHealthLoopback) | nindent 12 }}
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            {{- include "cluster-proxy-agent.healthProbe" (dict "path" "/readyz" "port" $healthPort "loopback" .Values.proxyAgentHealthLoopback) | nindent 12 }}
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            {{- include "cluster-proxy-agent.healthProbe" (dict "path" "/healthz" "port" $healthPort "loopback" .Values.proxyAgentHealthLoopback) | nindent 12 }}
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -78,14 +106,6 @@ spec:
             privileged: false
             runAsNonRoot: true
             readOnlyRootFilesystem: true
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              scheme: HTTP
-              port: 8888
-            initialDelaySeconds: 10
-            failureThreshold: 1
-            periodSeconds: 10
           env:
             {{- if .Values.proxyConfig.HTTP_PROXY }}
             - name: HTTP_PROXY
@@ -123,9 +143,31 @@ spec:
             - /agent
           args:
             - --v=2
+            - --proxy-agent-health-port={{ $healthPort }}
             {{- range .Values.addonAgentArgs }}
-            - {{ . }}
+            - {{ . | quote }}
             {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8888
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8888
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8888
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -137,9 +179,6 @@ spec:
           volumeMounts:
             - name: hub-kubeconfig
               mountPath: /etc/kubeconfig/
-              readOnly: true
-            - name: hub
-              mountPath: /etc/tls
               readOnly: true
           env:
             - name: POD_NAMESPACE
@@ -209,7 +248,7 @@ spec:
             {{- end }}
           {{- end }}
             {{- range .Values.additionalServiceProxyArgs }}
-            - {{ . }}
+            - {{ . | quote }}
             {{- end }}
             {{- /* rendered last so a per-spoke AddOnDeploymentConfig value wins over
                    the same flag set hub-wide via additionalServiceProxyArgs */}}
@@ -222,17 +261,27 @@ spec:
             {{- if .Values.serviceProxyTokenReviewCacheTTL }}
             - {{ printf "--token-review-cache-ttl=%s" .Values.serviceProxyTokenReviewCacheTTL | quote }}
             {{- end }}
-          livenessProbe:
+          startupProbe:
             httpGet:
               path: /healthz
               port: 8000
-            initialDelaySeconds: 2
-            periodSeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /readyz
               port: 8000
             periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

@@ -5,10 +5,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
+	"open-cluster-management.io/cluster-proxy/pkg/util"
 	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 )
 
@@ -99,7 +102,7 @@ func TestNewProxyServerDeployment_SetsPodSecurityContext(t *testing.T) {
 	config.Spec.ProxyServer.Namespace = "test"
 	config.Spec.ProxyServer.Image = "quay.io/open-cluster-management/cluster-proxy:test"
 
-	deploy := newProxyServerDeployment(config, "IfNotPresent", nil)
+	deploy := testProxyServerDeployment(t, config, "IfNotPresent")
 
 	expected := &corev1.PodSecurityContext{
 		RunAsNonRoot: ptr.To(true),
@@ -227,4 +230,76 @@ func TestProxyServerArgs_WithMinVersionAndCipherSuites(t *testing.T) {
 		"--tls-min-version="+sdktls.VersionToString(tlsConfig.MinVersion),
 	)
 	assert.Equal(t, expected, args)
+}
+
+func testProxyServerDeployment(t *testing.T, config *proxyv1alpha1.ManagedProxyConfiguration, policy string) *appsv1.Deployment {
+	t.Helper()
+	deploy, err := newProxyServerDeployment(config, policy, nil, nil)
+	requireNoError(t, err)
+	return deploy
+}
+
+func TestServerProbesFollowHealthPortOverrides(t *testing.T) {
+	config := newTestConfig(1)
+	config.Spec.Deploy = &proxyv1alpha1.ManagedProxyConfigurationDeploy{
+		Ports: proxyv1alpha1.ManagedProxyConfigurationDeployPorts{HealthServer: 8900},
+	}
+	deploy := testProxyServerDeployment(t, config, "IfNotPresent")
+	server := deploy.Spec.Template.Spec.Containers[0]
+	assert.Contains(t, server.Args, "--health-port=8900")
+	assert.Equal(t, 8900, server.LivenessProbe.HTTPGet.Port.IntValue())
+
+	config.Spec.ProxyServer.AdditionalArgs = []string{"--health-port", "8910"}
+	deploy = testProxyServerDeployment(t, config, "IfNotPresent")
+	server = deploy.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, 8910, server.LivenessProbe.HTTPGet.Port.IntValue())
+	assert.Equal(t, 8910, server.StartupProbe.HTTPGet.Port.IntValue())
+	assert.Equal(t, 8910, server.ReadinessProbe.HTTPGet.Port.IntValue())
+
+	config.Spec.ProxyServer.Entrypoint = &proxyv1alpha1.ManagedProxyConfigurationProxyServerEntrypoint{Type: proxyv1alpha1.EntryPointTypeHostname}
+	config.Spec.ProxyServer.AdditionalArgs = []string{"--health-bind-address=127.0.0.1", "--agent-port=9091"}
+	server = testProxyServerDeployment(t, config, "IfNotPresent").Spec.Template.Spec.Containers[0]
+	assert.Contains(t, server.Args, "--agent-port=9091")
+	assert.Contains(t, server.ReadinessProbe.Exec.Command, "http://127.0.0.1:8900/healthz")
+	assert.Equal(t, server.ReadinessProbe.Exec, server.StartupProbe.Exec)
+	assert.Equal(t, server.ReadinessProbe.Exec, server.LivenessProbe.Exec)
+
+	config.Spec.ProxyServer.AdditionalArgs = []string{"--agent-port=49152"}
+	_, err := newProxyServerDeployment(config, "IfNotPresent", nil, nil)
+	assert.ErrorContains(t, err, "49152")
+	config.Spec.ProxyServer.AdditionalArgs = []string{"--agent-port=9091"}
+	for _, mode := range []proxyv1alpha1.EntryPointType{proxyv1alpha1.EntryPointTypePortForward, proxyv1alpha1.EntryPointTypeLoadBalancerService} {
+		config.Spec.ProxyServer.Entrypoint.Type = mode
+		_, err := newProxyServerDeployment(config, "IfNotPresent", nil, nil)
+		assert.ErrorContains(t, err, "8091")
+	}
+
+	for _, arg := range []string{
+		"--health-port=0", "--health-port=8090", "--health-port=8091",
+		"--admin-port=80", "--admin-port=8092", "--admin-port=8091",
+		"--server-port=8095", "--server-port=8091", "--server-port=9090", "--agent-port=9091",
+	} {
+		_, err := newProxyServerDeployment(newTestConfig(1, arg), "IfNotPresent", nil, nil)
+		assert.Error(t, err, arg)
+	}
+}
+
+func TestAgentListenerMatchesExistingLoadBalancerTarget(t *testing.T) {
+	config := newTestConfig(1, "--agent-port=9091")
+	config.Spec.ProxyServer.Entrypoint = &proxyv1alpha1.ManagedProxyConfigurationProxyServerEntrypoint{
+		Type: proxyv1alpha1.EntryPointTypeLoadBalancerService, Port: 443,
+	}
+	service := &corev1.Service{Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{
+		{Port: 8090}, {Port: 443, TargetPort: intstr.FromInt32(9091)},
+	}}}
+	deployment, err := newProxyServerDeployment(config, "IfNotPresent", nil, service)
+	requireNoError(t, err)
+	assert.Contains(t, deployment.Spec.Template.Spec.Containers[0].Args, "--agent-port=9091")
+
+	service.Spec.Ports[1].TargetPort = intstr.FromInt32(8091)
+	_, err = newProxyServerDeployment(config, "IfNotPresent", nil, service)
+	assert.ErrorIs(t, err, util.ErrLoadBalancerPort)
+	service.Spec.Ports[1].Port = 8443
+	_, err = newProxyServerDeployment(config, "IfNotPresent", nil, service)
+	assert.ErrorContains(t, err, "no TCP port 443")
 }
