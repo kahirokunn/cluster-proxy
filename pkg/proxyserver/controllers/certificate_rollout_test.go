@@ -149,9 +149,11 @@ func TestProxyServerRolloutForServingCertificateChanges(t *testing.T) {
 }
 
 func TestDeletedConfigurationIgnoresLateSecretEvents(t *testing.T) {
-	r, config, _ := newCertificateRolloutReconciler(t)
-	requireNoError(t, proxyv1alpha1.AddToScheme(r.Scheme()))
-	result, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: config.Name}})
+	ctx := t.Context()
+	config := newCertificateConfig("deleted")
+	r, _ := newCertificateReconciler(t, config)
+	requireNoError(t, r.Delete(ctx, config))
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(config)})
 	requireNoError(t, err)
 	assert.True(t, result.IsZero())
 }
