@@ -3,7 +3,6 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -21,53 +20,40 @@ import (
 	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 )
 
-// TLS Profile Test runs serially because it mutates the ocm-tls-profile ConfigMap,
-// which restarts the cluster-proxy deployment and would break concurrent connectivity tests.
-var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configuration"),
+// Profile changes restart the proxies, so run these cases serially. Each
+// case replaces all TLS settings. Restoring them only once keeps kubelet
+// restart backoff from delaying the next connectivity check.
+var _ = Describe("TLS Profile Test", Serial, Ordered, ContinueOnFailure, Label("tls", "profile", "configuration"),
 	func() {
 		const tlsConfigMapName = sdktls.ConfigMapName
 
-		var (
-			originalConfigMapData map[string]string
-			configMapExisted      bool
-		)
-
-		BeforeEach(func() {
-			originalConfigMapData = nil
-			configMapExisted = false
-
-			By("Saving original TLS ConfigMap state")
-			existing, err := hubKubeClient.CoreV1().ConfigMaps(hubInstallNamespace).Get(context.TODO(), tlsConfigMapName, metav1.GetOptions{})
-			switch {
-			case err == nil:
-				configMapExisted = true
-				originalConfigMapData = maps.Clone(existing.Data)
-			case apierrors.IsNotFound(err):
-				// ConfigMap does not exist before the test; nothing to save.
-			default:
-				Expect(err).ToNot(HaveOccurred(), "Failed to get TLS ConfigMap in BeforeEach")
-			}
-		})
-
-		AfterEach(func() {
-			var expectedData map[string]string
-			By("Restoring original TLS ConfigMap state")
-			if configMapExisted {
-				applyConfigMap(hubInstallNamespace, tlsConfigMapName, originalConfigMapData)
-				expectedData = originalConfigMapData
+		BeforeAll(func(ctx SpecContext) {
+			By("Saving the original TLS ConfigMap")
+			original, err := hubKubeClient.CoreV1().ConfigMaps(hubInstallNamespace).Get(ctx, tlsConfigMapName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				original = nil
 			} else {
-				deleteConfigMap(hubInstallNamespace, tlsConfigMapName)
+				Expect(err).NotTo(HaveOccurred())
 			}
 
-			By("Waiting for deployment to be reconciled after ConfigMap cleanup")
-			waitForProxyServerTLSProfile(expectedTLSArgs(expectedData))
+			DeferCleanup(func() {
+				By("Restoring the original TLS ConfigMap")
+				var originalData map[string]string
+				if original != nil {
+					originalData = original.Data
+					applyConfigMap(hubInstallNamespace, tlsConfigMapName, originalData)
+				} else {
+					deleteConfigMap(hubInstallNamespace, tlsConfigMapName)
+				}
 
-			By("Waiting for cluster-proxy API path to recover after ConfigMap cleanup")
-			waitForClusterProxyKubeAPIAvailable()
+				By("Waiting for the original TLS profile and API access to recover")
+				waitForProxyServerTLSProfile(expectedTLSArgs(originalData))
+				waitForClusterProxyKubeAPIAvailable()
+			})
 		})
 
 		It("should apply TLS 1.2 with cipher suites from ConfigMap", Label("tls", "flags", "tls12"), func() {
-			By("Creating TLS ConfigMap with TLS 1.2 and cipher suites")
+			By("Configuring TLS 1.2 with cipher suites")
 			tlsProfile := map[string]string{
 				sdktls.ConfigMapKeyMinVersion:   "VersionTLS12",
 				sdktls.ConfigMapKeyCipherSuites: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
@@ -82,7 +68,7 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 		})
 
 		It("should apply TLS 1.3 with cipher suites from ConfigMap", Label("tls", "flags", "tls13"), func() {
-			By("Creating TLS ConfigMap with TLS 1.3 and cipher suites")
+			By("Configuring TLS 1.3 with cipher suites")
 			tlsProfile := map[string]string{
 				sdktls.ConfigMapKeyMinVersion:   "VersionTLS13",
 				sdktls.ConfigMapKeyCipherSuites: "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384",
@@ -97,7 +83,7 @@ var _ = Describe("TLS Profile Test", Serial, Label("tls", "profile", "configurat
 		})
 
 		It("should apply named groups from ConfigMap", Label("tls", "flags", "groups"), func() {
-			By("Creating TLS ConfigMap with TLS 1.2 and named groups")
+			By("Configuring TLS 1.2 with named groups")
 			tlsProfile := map[string]string{
 				sdktls.ConfigMapKeyMinVersion: "VersionTLS12",
 				sdktls.ConfigMapKeyGroups:     "x25519,secp256r1",
