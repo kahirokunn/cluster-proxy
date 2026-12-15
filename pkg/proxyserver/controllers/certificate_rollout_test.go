@@ -51,7 +51,7 @@ func TestProxyServerRolloutAfterHostnameCertificateRotation(t *testing.T) {
 	requireNoError(t, err)
 	assert.False(t, modified)
 
-	address, err := r.ensureEntrypoint(config)
+	address, _, err := r.ensureEntrypoint(config)
 	requireNoError(t, err)
 	_, err = r.ensureRotation(ctx, config, address)
 	requireNoError(t, err)

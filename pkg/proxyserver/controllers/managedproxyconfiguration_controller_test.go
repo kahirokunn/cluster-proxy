@@ -190,7 +190,7 @@ func TestEnsureUpdatesRenderedServiceWithoutGenerationChange(t *testing.T) {
 
 func TestOmittedEntrypointNeedsNoLoadBalancer(t *testing.T) {
 	r := &ManagedProxyConfigurationReconciler{}
-	address, err := r.ensureEntrypoint(newTestConfig(1))
+	address, _, err := r.ensureEntrypoint(newTestConfig(1))
 	requireNoError(t, err)
 	assert.Empty(t, address)
 }
@@ -246,7 +246,7 @@ func TestEnsureEntrypointLoadBalancerAddress(t *testing.T) {
 				ServiceGetter: kubefake.NewClientset(lbSvc).CoreV1(),
 			}
 
-			entrypoint, err := reconciler.ensureEntrypoint(config)
+			entrypoint, _, err := reconciler.ensureEntrypoint(config)
 			if len(tc.expectedErr) > 0 {
 				assert.EqualError(t, err, tc.expectedErr)
 				return

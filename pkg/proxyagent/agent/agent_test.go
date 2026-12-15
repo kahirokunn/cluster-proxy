@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	fakekube "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	clienttesting "k8s.io/client-go/testing"
@@ -412,6 +413,39 @@ func TestNewAgentAddon(t *testing.T) {
 			verifyManifests:         func(t *testing.T, manifests []runtime.Object) {},
 		},
 		{
+			name:    "do not render agent manifests for an unpublished load balancer port",
+			cluster: newCluster(clusterName, true),
+			addon:   newAddonWithDeploymentConfig(),
+			managedProxyConfig: func() *proxyv1alpha1.ManagedProxyConfiguration {
+				config := newManagedProxyConfig(managedProxyConfigName, proxyv1alpha1.EntryPointTypeLoadBalancerService)
+				config.Spec.ProxyServer.Entrypoint.Port = 443
+				return config
+			}(),
+			kubeObjs:         []runtime.Object{newLoadBalancerService("1.2.3.4")},
+			expectedErrorMsg: "no TCP port 443",
+		},
+		{
+			name:    "agent connects to the load balancer port mapped to the custom ANP listener",
+			cluster: newCluster(clusterName, true),
+			addon:   newAddonWithDeploymentConfig(),
+			managedProxyConfig: func() *proxyv1alpha1.ManagedProxyConfiguration {
+				config := newManagedProxyConfig(managedProxyConfigName, proxyv1alpha1.EntryPointTypeLoadBalancerService)
+				config.Spec.ProxyServer.Entrypoint.Port = 443
+				config.Spec.ProxyServer.AdditionalArgs = []string{"--agent-port=8091", "--agent-port", "9091"}
+				return config
+			}(),
+			addOndDeploymentConfigs: []runtime.Object{newAddOnDeploymentConfigWithVariables(addOndDeployConfigName, clusterName)},
+			kubeObjs: []runtime.Object{func() *corev1.Service {
+				svc := newLoadBalancerService("1.2.3.4")
+				svc.Spec.Ports = []corev1.ServicePort{{Port: 443, TargetPort: intstr.FromInt32(9091)}}
+				return svc
+			}()},
+			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
+				agent := getDeploymentContainer(getAgentDeployment(manifests), "proxy-agent")
+				assert.Contains(t, agent.Args, "--proxy-server-port=443")
+			},
+		},
+		{
 			name:    "balancer service proxy server",
 			cluster: newCluster(clusterName, true),
 			addon: func() *addonv1beta1.ManagedClusterAddOn {
@@ -421,8 +455,12 @@ func TestNewAgentAddon(t *testing.T) {
 			}(),
 			managedProxyConfig:      newProxyConfigWithPort(proxyv1alpha1.EntryPointTypeLoadBalancerService, 9091),
 			addOndDeploymentConfigs: []runtime.Object{},
-			kubeObjs:                []runtime.Object{newLoadBalancerService("1.2.3.4")},
-			enableKubeApiProxy:      true,
+			kubeObjs: []runtime.Object{func() *corev1.Service {
+				svc := newLoadBalancerService("1.2.3.4")
+				svc.Spec.Ports = []corev1.ServicePort{{Port: 9091, TargetPort: intstr.FromInt32(8091)}}
+				return svc
+			}()},
+			enableKubeApiProxy: true,
 			verifyManifests: func(t *testing.T, manifests []runtime.Object) {
 				assert.Len(t, manifests, len(expectedManifestNames))
 				assert.ElementsMatch(t, expectedManifestNames, manifestNames(manifests))
@@ -1710,6 +1748,7 @@ func newAddOnDeploymentConfigWithResourcesRequirement(name, namespace, container
 
 func newLoadBalancerService(ingress string) *corev1.Service {
 	svc := &corev1.Service{
+		Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 8091}}},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "lbsvc",
 			Namespace: "test",

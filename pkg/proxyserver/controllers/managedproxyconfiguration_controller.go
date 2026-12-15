@@ -55,6 +55,12 @@ var _ reconcile.Reconciler = &ManagedProxyConfigurationReconciler{}
 
 var log = ctrl.Log.WithName("ClusterManagementAddonReconciler")
 
+// The controller does not watch Services. Check for an assigned address or
+// a corrected target port without backing off like a failed API request.
+const loadBalancerRetryInterval = 30 * time.Second
+
+var errLoadBalancerPending = errors.New("external address not yet provisioned")
+
 func RegisterClusterManagementAddonReconciler(
 	mgr manager.Manager,
 	selfSigner selfsigned.SelfSigner,
@@ -135,6 +141,9 @@ func (c *ManagedProxyConfigurationReconciler) Reconcile(ctx context.Context, req
 
 	certificates, failureReason, reconcileErr := c.reconcileResources(ctx, config)
 	statusErr := c.refreshStatus(ctx, config, failureReason, reconcileErr, certificates)
+	if statusErr == nil && errors.Is(reconcileErr, errLoadBalancerPending) {
+		return reconcile.Result{RequeueAfter: loadBalancerRetryInterval}, nil
+	}
 	if failureReason == secretConflictReason && statusErr == nil {
 		// Another configuration can release a Secret without triggering our watch.
 		return reconcile.Result{RequeueAfter: time.Minute}, nil
@@ -150,8 +159,11 @@ func (c *ManagedProxyConfigurationReconciler) reconcileResources(ctx context.Con
 	if err != nil {
 		return secrets.conflicts, "CertificateRotationFailed", err
 	}
-	entrypoint, err := c.ensureEntrypoint(config)
+	entrypoint, _, err := c.ensureEntrypoint(config)
 	if err != nil {
+		if errors.Is(err, reconcile.TerminalError(nil)) {
+			return secrets.conflicts, "InvalidProxyServerConfiguration", err
+		}
 		return secrets.conflicts, "EntrypointUnavailable", err
 	}
 	certificates, err := c.rotateCertificates(ctx, config, entrypoint, secrets)
@@ -387,16 +399,20 @@ func renderedResourceHash(resource client.Object) (string, error) {
 	return addonutils.GetSpecHash(&unstructured.Unstructured{Object: content})
 }
 
-func (c *ManagedProxyConfigurationReconciler) ensureEntrypoint(config *proxyv1alpha1.ManagedProxyConfiguration) (string, error) {
-	if config.Spec.ProxyServer.Entrypoint == nil {
-		return "", nil
+func (c *ManagedProxyConfigurationReconciler) ensureEntrypoint(config *proxyv1alpha1.ManagedProxyConfiguration) (string, *corev1.Service, error) {
+	entrypoint := config.Spec.ProxyServer.Entrypoint
+	if err := util.ValidateProxyServerEntrypoint(entrypoint); err != nil {
+		return "", nil, reconcile.TerminalError(err)
 	}
-	if config.Spec.ProxyServer.Entrypoint.Type == proxyv1alpha1.EntryPointTypeLoadBalancerService {
+	if entrypoint == nil {
+		return "", nil, nil
+	}
+	if entrypoint.Type == proxyv1alpha1.EntryPointTypeLoadBalancerService {
 		proxyService := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace:   config.Spec.ProxyServer.Namespace,
-				Name:        config.Spec.ProxyServer.Entrypoint.LoadBalancerService.Name,
-				Annotations: getAnnotation(config.Spec.ProxyServer.Entrypoint.LoadBalancerService.Annotations),
+				Name:        entrypoint.LoadBalancerService.Name,
+				Annotations: getAnnotation(entrypoint.LoadBalancerService.Annotations),
 			},
 			Spec: corev1.ServiceSpec{
 				Selector: map[string]string{
@@ -417,26 +433,22 @@ func (c *ManagedProxyConfigurationReconciler) ensureEntrypoint(config *proxyv1al
 		}
 		if err := c.Create(context.TODO(), proxyService); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
-				return "", fmt.Errorf("failed to ensure entrypoint service for proxy-server: %w", err)
+				return "", nil, fmt.Errorf("failed to ensure entrypoint service for proxy-server: %w", err)
 			}
 		}
-	}
-
-	switch config.Spec.ProxyServer.Entrypoint.Type {
-	case proxyv1alpha1.EntryPointTypeLoadBalancerService:
 		namespace := config.Spec.ProxyServer.Namespace
-		name := config.Spec.ProxyServer.Entrypoint.LoadBalancerService.Name
+		name := entrypoint.LoadBalancerService.Name
 		lbSvc, err := c.ServiceGetter.Services(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
-			return "", fmt.Errorf("failed to get service %q/%q: %w", namespace, name, err)
+			return "", nil, fmt.Errorf("failed to get service %q/%q: %w", namespace, name, err)
 		}
 		address := util.LoadBalancerIngressAddress(lbSvc)
 		if len(address) == 0 {
-			return "", errors.New("external address not yet provisioned")
+			return "", nil, errLoadBalancerPending
 		}
-		return address, nil
+		return address, lbSvc, nil
 	}
-	return "", nil
+	return "", nil, nil
 }
 
 func (c *ManagedProxyConfigurationReconciler) ensureBasicResources(ctx context.Context, config *proxyv1alpha1.ManagedProxyConfiguration) error {
