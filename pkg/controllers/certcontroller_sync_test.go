@@ -19,6 +19,7 @@ import (
 	"open-cluster-management.io/cluster-proxy/pkg/constant"
 	proxyfake "open-cluster-management.io/cluster-proxy/pkg/generated/clientset/versioned/fake"
 	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
+	"open-cluster-management.io/cluster-proxy/pkg/utils"
 	"open-cluster-management.io/sdk-go/pkg/certrotation"
 )
 
@@ -34,7 +35,7 @@ func TestAfterSecretSyncWaitsForTheCache(t *testing.T) {
 	informer := factory.Core().V1().Secrets().Informer()
 
 	var syncedWhenCalled bool
-	wrapped := afterSecretSync(informer, reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+	wrapped := utils.AfterSecretSync(informer, reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
 		syncedWhenCalled = informer.HasSynced()
 		return reconcile.Result{}, nil
 	}))
@@ -55,7 +56,7 @@ func TestAfterSecretSyncFailsWhenTheCacheNeverSyncs(t *testing.T) {
 	informer := factory.Core().V1().Secrets().Informer()
 
 	called := false
-	wrapped := afterSecretSync(informer, reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+	wrapped := utils.AfterSecretSync(informer, reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
 		called = true
 		return reconcile.Result{}, nil
 	}))

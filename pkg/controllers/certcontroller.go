@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/openshift/library-go/pkg/crypto"
@@ -12,7 +11,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	informercorev1 "k8s.io/client-go/informers/core/v1"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
-	"k8s.io/client-go/tools/cache"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,6 +23,7 @@ import (
 	"open-cluster-management.io/cluster-proxy/pkg/constant"
 	proxyclient "open-cluster-management.io/cluster-proxy/pkg/generated/clientset/versioned/typed/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/proxyserver/operator/authentication/selfsigned"
+	"open-cluster-management.io/cluster-proxy/pkg/utils"
 	certrotation "open-cluster-management.io/sdk-go/pkg/certrotation"
 )
 
@@ -80,7 +79,7 @@ func registerCertController(certNamespace string,
 				}}}
 			}),
 		}).
-		Complete(afterSecretSync(servingSecrets.Informer(), &reconcileServerCertificates{
+		Complete(utils.AfterSecretSync(servingSecrets.Informer(), &reconcileServerCertificates{
 			client:                mgr.GetClient(),
 			configs:               configs,
 			signerSecretName:      signerSecretName,
@@ -94,19 +93,6 @@ func registerCertController(certNamespace string,
 				Client:    secretGetter,
 			},
 		}))
-}
-
-// afterSecretSync holds a reconcile until the Secret informer has synced. The
-// rotation decides whether to reissue from the informer's cache, so reconciling
-// against a cache that has not caught up can read a Secret that is already gone
-// and skip reissuing it.
-func afterSecretSync(informer cache.SharedIndexInformer, reconciler reconcile.Reconciler) reconcile.Reconciler {
-	return reconcile.Func(func(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
-		if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
-			return reconcile.Result{}, errors.New("timed out waiting for the secret cache to sync")
-		}
-		return reconciler.Reconcile(ctx, request)
-	})
 }
 
 func (r *reconcileServerCertificates) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {

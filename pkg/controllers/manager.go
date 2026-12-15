@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -15,12 +16,16 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/textlogger"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"open-cluster-management.io/cluster-proxy/pkg/constant"
+	"open-cluster-management.io/cluster-proxy/pkg/utils"
 
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -85,13 +90,21 @@ func runControllerManager(ctx context.Context) error {
 	servingSecrets := informerFactory.Core().V1().Secrets()
 	// Instantiate the shared informer before starting the factory; one created
 	// afterwards is never started and its cache never syncs.
-	servingSecrets.Informer()
+	servingInformer := servingSecrets.Informer()
 
 	go informerFactory.Start(ctx.Done())
 
 	// New controller manager
 	mgr, err := manager.New(kubeConfig, manager.Options{
 		Scheme: scheme,
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Secret{}: {
+					Namespaces: map[string]cache.Config{signerSecretNamespace: {}},
+					Field:      fields.OneTermEqualSelector("metadata.name", signerSecretName),
+				},
+			},
+		},
 		Metrics: metricsserver.Options{
 			BindAddress: metricsAddr,
 		},
@@ -119,6 +132,21 @@ func runControllerManager(ctx context.Context) error {
 	if err != nil {
 		klog.Error(err, "unable to set up cert-controller")
 		return fmt.Errorf("set up cert controller: %w", err)
+	}
+
+	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
+		return fmt.Errorf("register liveness check: %w", err)
+	}
+	readiness := &utils.ControllerReadiness{
+		Cache:         mgr.GetCache(),
+		Watched:       []client.Object{&corev1.Secret{}},
+		SecretsSynced: servingInformer.HasSynced,
+	}
+	if err := mgr.Add(readiness); err != nil {
+		return fmt.Errorf("register Secret cache sync: %w", err)
+	}
+	if err := mgr.AddReadyzCheck("caches", readiness.Check(ctx)); err != nil {
+		return fmt.Errorf("register readiness check: %w", err)
 	}
 
 	if err := mgr.Start(ctx); err != nil {
