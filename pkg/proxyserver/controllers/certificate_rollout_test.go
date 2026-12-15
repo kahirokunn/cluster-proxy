@@ -22,6 +22,7 @@ import (
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	proxyv1alpha1 "open-cluster-management.io/cluster-proxy/pkg/apis/proxy/v1alpha1"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
@@ -145,6 +146,16 @@ func TestProxyServerRolloutForServingCertificateChanges(t *testing.T) {
 			assert.False(t, modified)
 		})
 	}
+}
+
+func TestDeletedConfigurationIgnoresLateSecretEvents(t *testing.T) {
+	ctx := t.Context()
+	config := newCertificateConfig("deleted")
+	r, _ := newCertificateReconciler(t, config)
+	requireNoError(t, r.Delete(ctx, config))
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(config)})
+	requireNoError(t, err)
+	assert.True(t, result.IsZero())
 }
 
 func TestProxyServerCertificateReadFailurePreservesDeployment(t *testing.T) {
