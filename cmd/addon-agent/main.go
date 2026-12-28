@@ -4,7 +4,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"sync/atomic"
@@ -16,12 +15,10 @@ import (
 	"k8s.io/klog/v2/textlogger"
 
 	"open-cluster-management.io/addon-framework/pkg/lease"
-	addonutils "open-cluster-management.io/addon-framework/pkg/utils"
 	"open-cluster-management.io/cluster-proxy/pkg/common"
 	"open-cluster-management.io/cluster-proxy/pkg/util"
 
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/healthz"
 )
 
 var (
@@ -30,24 +27,18 @@ var (
 	proxyServerNamespace        string
 	enablePortForwardProxy      bool
 	enableProxyAgentHealthCheck bool
+	proxyAgentHealthPort        int
 )
 
 // envKeyPodNamespace represents the environment variable key for the addon agent namespace.
 const envKeyPodNamespace = "POD_NAMESPACE"
 
-// proxyAgentHealthAddr is the address of the proxy-agent health server.
-// The addon-agent and proxy-agent containers run in the same Pod and share the network namespace,
-// so we can access the proxy-agent's health server via localhost.
-const proxyAgentHealthAddr = "localhost:8093"
-
-// checkProxyAgentReadiness returns a health check function that checks if the proxy-agent
-// is connected to the proxy-server by querying the proxy-agent's /readyz endpoint.
-// Since both containers share the same network namespace within the Pod, this function
-// can reach the proxy-agent's health server at localhost:8093.
-func checkProxyAgentReadiness() func() bool {
+// Lease updates optionally follow the same readiness endpoint as the kubelet.
+func checkProxyAgentReadiness(port int) func() bool {
+	url := fmt.Sprintf("http://localhost:%d/readyz", port)
 	client := &http.Client{Timeout: 5 * time.Second}
 	return func() bool {
-		resp, err := client.Get(fmt.Sprintf("http://%s/readyz", proxyAgentHealthAddr))
+		resp, err := client.Get(url)
 		if err != nil {
 			klog.V(4).Infof("Failed to check proxy-agent readiness: %v", err)
 			return false
@@ -77,6 +68,7 @@ func main() {
 		"If true, running a local server forwarding tunnel shakes to proxy-server pods")
 	flag.BoolVar(&enableProxyAgentHealthCheck, "enable-proxy-agent-health-check", true,
 		"If true, check proxy-agent connection status before updating lease")
+	flag.IntVar(&proxyAgentHealthPort, "proxy-agent-health-port", 8093, "Health port of the proxy-agent in this Pod")
 	flag.Parse()
 
 	// pipe controller-runtime logs to klog
@@ -100,7 +92,7 @@ func main() {
 	var healthCheckFuncs []func() bool
 	if enableProxyAgentHealthCheck {
 		klog.Infof("Proxy-agent health check enabled, lease will only update when proxy-agent is connected")
-		healthCheckFuncs = []func() bool{checkProxyAgentReadiness()}
+		healthCheckFuncs = []func() bool{checkProxyAgentReadiness(proxyAgentHealthPort)}
 	}
 	leaseUpdater := lease.NewLeaseUpdater(
 		spokeClient,
@@ -109,10 +101,11 @@ func main() {
 		healthCheckFuncs...,
 	).WithHubLeaseConfig(cfg, clusterName)
 
-	ctx := context.Background()
+	ctx := ctrl.SetupSignalHandler()
 
 	readiness := &atomic.Value{}
 	readiness.Store(true)
+	var stopPortForward func()
 	if enablePortForwardProxy {
 		readiness.Store(false)
 		klog.Infof("Running local port-forward proxy")
@@ -123,60 +116,37 @@ func main() {
 			common.LabelKeyComponentName+"="+common.ComponentNameProxyServer,
 			8091,
 		)
-		_, err := rr.Listen(ctx)
+		stopPortForward, err = rr.Listen(ctx)
 		if err != nil {
 			panic(err)
 		}
 	}
 
-	// If the certificates is changed, we need to restart the agent to load the new certificates.
-	cc, err := addonutils.NewConfigChecker("certificates check", "/etc/tls/tls.crt", "/etc/tls/tls.key")
-	if err != nil {
-		klog.Fatalf("failed create certificates checker: %v", err)
-	}
-	cc.SetReload(true)
-
-	go serveHealthProbes(ctx.Done(), ":8888", map[string]healthz.Checker{
-		"certificates": cc.Check,
-		"port forward proxy readiness": func(_ *http.Request) error {
-			if !readiness.Load().(bool) {
-				return fmt.Errorf("not ready")
-			}
-			return nil
-		},
-	})
-
-	klog.Infof("Starting lease updater")
-	leaseUpdater.Start(ctx)
-	<-ctx.Done()
-}
-
-// serveHealthProbes starts a server to check healthz and readyz probes
-func serveHealthProbes(stop <-chan struct{}, address string, healthCheckers map[string]healthz.Checker) {
+	go leaseUpdater.Start(ctx)
 	mux := http.NewServeMux()
-	mux.Handle("/healthz", http.StripPrefix("/healthz", &healthz.Handler{Checks: healthCheckers}))
-
-	server := http.Server{
-		Handler: mux,
-	}
-
-	ln, err := net.Listen("tcp", address)
-	if err != nil {
-		klog.Errorf("error listening on %s: %v", address, err)
-		return
-	}
-
-	klog.Infof("heath probes server is running...")
-	// Run server
-	go func() {
-		if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
-			klog.Fatal(err)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if ctx.Err() == nil && !readiness.Load().(bool) {
+			http.Error(w, "local listener stopped", http.StatusServiceUnavailable)
+			return
 		}
-	}()
-
-	// Shutdown the server when stop is closed
-	<-stop
-	if err := server.Shutdown(context.Background()); err != nil {
-		klog.Fatal(err)
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if ctx.Err() != nil || !readiness.Load().(bool) {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	server := &http.Server{Addr: ":8888", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	context.AfterFunc(ctx, func() {
+		// Keep liveness available and readiness false while existing tunnels drain.
+		if stopPortForward != nil {
+			stopPortForward()
+		}
+		server.Close()
+	})
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		klog.Fatalf("serving addon-agent probes: %v", err)
 	}
 }

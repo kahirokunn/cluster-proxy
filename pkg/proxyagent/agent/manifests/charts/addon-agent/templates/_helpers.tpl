@@ -34,3 +34,15 @@ identity that must be forwarded with Kubernetes impersonation.
 {{- end -}}
 {{- $requiresImpersonation -}}
 {{- end -}}
+
+{{/* A loopback-only ANP listener is reachable only from within the Pod. */}}
+{{- define "cluster-proxy-agent.healthProbe" -}}
+{{- if .loopback -}}
+exec:
+  command: ["wget", "-q", "-Y", "off", "-O", "-", "http://{{ .loopback }}{{ .path }}"]
+{{- else -}}
+httpGet:
+  path: {{ .path }}
+  port: {{ .port }}
+{{- end -}}
+{{- end -}}

@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -37,13 +40,59 @@ func TestDrainConfigValidation(t *testing.T) {
 }
 
 func TestHealthProbeServerReadiness(t *testing.T) {
-	server := NewHealthProbeServer("127.0.0.1:8000")
+	var unavailable bool
+	server := NewHealthProbeServer("127.0.0.1:8000", func(*http.Request) error {
+		if unavailable {
+			return io.EOF
+		}
+		return nil
+	})
+	assertProbeStatus(t, server, "/readyz", http.StatusServiceUnavailable)
+	server.SetReady(true)
 	assertProbeStatus(t, server, "/healthz", http.StatusOK)
 	assertProbeStatus(t, server, "/readyz", http.StatusOK)
 
+	unavailable = true
+	assertProbeStatus(t, server, "/readyz", http.StatusServiceUnavailable)
+	assertProbeStatus(t, server, "/healthz", http.StatusOK)
+	unavailable = false
+	assertProbeStatus(t, server, "/readyz", http.StatusOK)
 	server.SetReady(false)
 	assertProbeStatus(t, server, "/readyz", http.StatusServiceUnavailable)
 	assertProbeStatus(t, server, "/healthz", http.StatusOK)
+}
+
+func TestReadinessSharesOnlyConcurrentChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		server := NewHealthProbeServer(":8000", func(req *http.Request) error {
+			calls.Add(1)
+			<-release
+			return req.Context().Err()
+		})
+		server.SetReady(true)
+		probe := func(ctx context.Context) int {
+			response := httptest.NewRecorder()
+			server.Handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodGet, "/readyz", nil))
+			return response.Code
+		}
+		results := make(chan int, 2)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { results <- probe(ctx) }()
+		synctest.Wait()
+		go func() { results <- probe(t.Context()) }()
+		synctest.Wait()
+		cancel()
+		close(release)
+		if <-results != http.StatusOK || <-results != http.StatusOK || calls.Load() != 1 {
+			t.Fatal("overlapping probes did not share one successful check")
+		}
+		if probe(t.Context()) != http.StatusOK || calls.Load() != 2 {
+			t.Fatal("subsequent probe reused a completed check")
+		}
+	})
 }
 
 func TestRunHTTPServersWaitsForMinimumDrainDuration(t *testing.T) {
@@ -391,4 +440,38 @@ func openHijackedConnection(t *testing.T, address string) net.Conn {
 		t.Fatalf("unexpected upgrade response status: %d", response.StatusCode)
 	}
 	return connection
+}
+
+func TestServingTLSCheckRequiresAWorkingListener(t *testing.T) {
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+	check, err := servingTLSCheck(server.Listener.Addr().String(), server.TLS.Certificates[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/readyz", nil)
+	if err := check(req); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+	if err := check(req); err == nil {
+		t.Fatal("closed TLS listener reported ready")
+	}
+}
+
+func TestProbeServerNameSkipsUnusableSANs(t *testing.T) {
+	cert := &x509.Certificate{DNSNames: []string{"10.0.0.5", "*", "*.example.test"}}
+	name, err := probeServerName(cert)
+	if err != nil || name != "probe.example.test" {
+		t.Fatalf("expected a verifiable wildcard name, got %q, %v", name, err)
+	}
+	cert.DNSNames = cert.DNSNames[:2]
+	if _, err := probeServerName(cert); err == nil {
+		t.Fatal("accepted a DNS-only IP address or bare wildcard")
+	}
+	cert.IPAddresses = []net.IP{net.ParseIP("192.0.2.1")}
+	name, err = probeServerName(cert)
+	if err != nil || name != "192.0.2.1" {
+		t.Fatalf("expected the IP SAN, got %q, %v", name, err)
+	}
 }

@@ -22,9 +22,7 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/streaming/pkg/httpstream"
 
-	addonutils "open-cluster-management.io/addon-framework/pkg/utils"
 	addonclient "open-cluster-management.io/api/client/addon/clientset/versioned"
-	sdktls "open-cluster-management.io/sdk-go/pkg/tls"
 
 	"open-cluster-management.io/cluster-proxy/pkg/constant"
 	clusterproxyutil "open-cluster-management.io/cluster-proxy/pkg/util"
@@ -144,29 +142,49 @@ func newUserServer() *userServer {
 	return server
 }
 
+func (k *userServer) loadClientTLS() (*tls.Config, *x509.CertPool, error) {
+	proxyTLS, err := util.GetClientTLSConfig(k.proxyCACertPath, k.proxyCertPath, k.proxyKeyPath, k.proxyServerHost, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	roots, err := certutil.NewPool(k.serviceProxyCACertPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to load service proxy ca cert: %w", err)
+	}
+	return proxyTLS, roots, nil
+}
+
+func (k *userServer) snapshotConfig() (utils.FileSnapshot, error) {
+	return utils.SnapshotProxyFiles(k.serverCert, k.serverKey,
+		k.proxyCACertPath, k.proxyCertPath, k.proxyKeyPath, k.serviceProxyCACertPath)
+}
+
+func (k *userServer) validateConfig() (utils.FileSnapshot, error) {
+	files, err := k.snapshotConfig()
+	if err != nil {
+		return nil, err
+	}
+	_, _, err = k.loadClientTLS()
+	return files, err
+}
+
+func (k *userServer) proxyServerAddress() string {
+	return net.JoinHostPort(k.proxyServerHost, strconv.Itoa(k.proxyServerPort))
+}
+
 func (k *userServer) init(
 	ctx context.Context,
 	kubeClient kubernetes.Interface,
 	addonClient addonclient.Interface,
 	podNamespace string,
+	proxyTLSCfg *tls.Config,
 ) error {
-	proxyTLSCfg, err := util.GetClientTLSConfig(k.proxyCACertPath, k.proxyCertPath, k.proxyKeyPath, k.proxyServerHost, nil)
-	if err != nil {
-		return err
-	}
-
-	// prepare ca for service proxy server
-	k.serviceProxyRootCA, err = certutil.NewPool(k.serviceProxyCACertPath)
-	if err != nil {
-		return fmt.Errorf("failed to load service proxy ca cert: %w", err)
-	}
-
 	k.getTunnel = func(tunnelCtx context.Context) (konnectivity.Tunnel, error) {
 		// instantiate a gprc proxy dialer
 		tunnel, err := konnectivity.CreateSingleUseGrpcTunnelWithContext(
 			ctx,
 			tunnelCtx,
-			net.JoinHostPort(k.proxyServerHost, strconv.Itoa(k.proxyServerPort)),
+			k.proxyServerAddress(),
 			grpc.WithTransportCredentials(grpccredentials.NewTLS(proxyTLSCfg)),
 			grpc.WithKeepaliveParams(keepalive.ClientParameters{
 				Time: time.Minute * 10,
@@ -185,6 +203,7 @@ func (k *userServer) init(
 	// Start the service allowlist watcher. The watcher enforces default-deny:
 	// only services listed in the ConfigMap are reachable via the service proxy
 	// path. Kube-apiserver proxy requests are not subject to this check.
+	var err error
 	k.serviceAllowlist, err = startServiceAllowlistWatcher(ctx, kubeClient, podNamespace, k.exposedServicesConfigMap)
 	if err != nil {
 		return fmt.Errorf("failed to start service allowlist watcher: %w", err)
@@ -359,35 +378,27 @@ func (k *userServer) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to create add-on client: %w", err)
 	}
 
-	if err = k.init(runCtx, kubeClient, addonClient, podNamespace); err != nil {
+	files, err := k.snapshotConfig()
+	if err != nil {
+		return err
+	}
+
+	proxyTLSCfg, roots, err := k.loadClientTLS()
+	if err != nil {
+		return err
+	}
+	k.serviceProxyRootCA = roots
+	if err = k.init(runCtx, kubeClient, addonClient, podNamespace, proxyTLSCfg); err != nil {
 		return err
 	}
 	defer k.transportPool.closeAll()
 
-	sdkTLSConfig, err := sdktls.StartTLSConfigMapWatcher(runCtx, kubeClient, podNamespace, func() {
-		klog.Info("TLS ConfigMap changed, shutting down gracefully for restart")
-		cancel()
-	})
+	tlsConfig, err := utils.StartProxyConfigWatcher(runCtx, cancel, kubeClient, podNamespace, files.Changed, k.validateConfig)
 	if err != nil {
-		return fmt.Errorf("failed to start TLS ConfigMap watcher: %w", err)
-	}
-	klog.Infof("TLS config loaded: minVersion=%s, ciphersuites=%s, groups=%s", sdktls.VersionToString(sdkTLSConfig.MinVersion),
-		sdktls.CipherSuitesToString(sdkTLSConfig.CipherSuites), sdktls.GroupsToString(sdkTLSConfig.Groups))
-
-	cc, err := addonutils.NewConfigChecker("user-server", k.proxyCACertPath, k.proxyCertPath, k.proxyKeyPath, k.serverCert, k.serverKey, k.serviceProxyCACertPath)
-	if err != nil {
-		return fmt.Errorf("failed to create config checker: %w", err)
+		return err
 	}
 
-	tlsConfig := &tls.Config{
-		MinVersion:   sdkTLSConfig.MinVersion,
-		CipherSuites: sdkTLSConfig.CipherSuites,
-		// Named groups from the TLS profile; nil when unconfigured, in which
-		// case Go's default group preferences apply.
-		CurvePreferences: sdkTLSConfig.Groups,
-	}
-
-	healthServer := utils.NewHealthProbeServer(":8000", cc.Check)
+	healthServer := utils.NewHealthProbeServer(":8000", proxyServerReadiness(k.proxyServerAddress(), proxyTLSCfg))
 	publicServer := utils.NewProxyHTTPServer(fmt.Sprintf(":%d", k.serverPort), tlsConfig, k)
 
 	klog.Infof("starting user HTTPS server on %d and health server on 8000", k.serverPort)
